@@ -52,7 +52,7 @@ A Discord support bot for **forum channels** that syncs support and feature requ
 | `/issue unlink` | Staff | Remove the link (the issue is left untouched) |
 | `/issue status` | Staff | Show the linked issue's state, labels, and assignees |
 | `/stats [days]` | Staff | Support activity for the last `days` (default 30), shown only to you |
-| `/lock-closed` | Staff | Lock closed support posts that aren't locked yet (e.g. closed before closing started locking them), so only their author or staff can reopen them. Posts Discord archived only for being idle are skipped |
+| `/lock-closed` | Staff | Make sure every closed support post is locked and has a message with the **Reactivate** button, so only its author or staff can reopen it. Every locked post is checked too, open or not; any post missing that message (e.g. closed before closing started locking them, or locked by hand) gets one, then is locked. Posts Discord archived only for being idle are skipped |
 | `/announce post [channel] [ping] [publish]` | Staff | Open the announcement builder, then post to `channel` (default: the current one). Pinging @everyone or a role that isn't mentionable needs **Mention Everyone** in that channel |
 | `/announce edit <message>` | Staff | Open an announcement posted with `/announce post` in the builder, given its message link. Saving doesn't ping anyone again |
 | `/faq [entry] [user]` | Staff | With `entry`, answer the current post with that FAQ entry, pinging `user` (default: whoever opened the post). Suggestions match the post. With nothing filled in, open the FAQ panel to generate, merge, add, edit, delete, publish, or download entries |

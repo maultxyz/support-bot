@@ -29,6 +29,7 @@ import {
   KIND_LABEL,
   linkEmbed,
   reactivateButton,
+  reopenNoticeLines,
   RESOLVE_REASONS,
   resolveReasonPicker,
   setTopicTags,
@@ -297,8 +298,8 @@ async function handleReactivate(interaction: ButtonInteraction) {
   const components = withoutComponent(interaction.message, ComponentIds.reactivate);
   await interaction.deferUpdate();
 
-  // Already reopened, e.g. by staff.
-  if (!posts.get(thread.id)?.closedAt) {
+  // Already reopened, e.g. by staff. Posts closed before the bot tracked them have no record, but are locked.
+  if (!posts.get(thread.id)?.closedAt && !thread.locked) {
     await interaction.followUp({ content: "This post isn't closed anymore.", flags: MessageFlags.Ephemeral });
     // Messages in a closed post can't be edited, so the button only goes away if the post is open.
     if (!thread.archived) await interaction.editReply({ components }).catch(() => {});
@@ -335,11 +336,7 @@ async function resolvePost(
 
   const lines = [`Closed as **${info.label}** by ${actor}.`];
   if (closedIssue && link) lines.push(`Closed [${link.repo}#${link.issueNumber}](${link.issueUrl}).`);
-  lines.push(
-    "",
-    "🔒 Only the person who opened this post or staff can reopen it, with the **Reactivate** button below.",
-    `Have a different question? Create a new post in <#${thread.parentId}>.`,
-  );
+  lines.push("", ...reopenNoticeLines(thread));
   await announce({
     embeds: [
       new EmbedBuilder()

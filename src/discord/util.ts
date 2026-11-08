@@ -160,6 +160,22 @@ export const RESOLVE_REASONS: Record<
 };
 
 /** Staff-only picker shown when staff press "Mark resolved". */
+/** Lines on a closing message saying who can reopen the post (closed posts are locked) and where to ask instead. */
+export function reopenNoticeLines(thread: AnyThreadChannel) {
+  return [
+    "🔒 Only the person who opened this post or staff can reopen it, with the **Reactivate** button below.",
+    `Have a different question? Create a new post in <#${thread.parentId}>.`,
+  ];
+}
+
+/** Whether a message carries the button with this custom ID. */
+export function hasComponent(message: Message, customId: string) {
+  return message.components.some((row) => {
+    const json = row.toJSON();
+    return json.type === ComponentType.ActionRow && json.components.some((c) => "custom_id" in c && c.custom_id === customId);
+  });
+}
+
 /** Shown on the message that closes a post; only its author or staff can use it. */
 export function reactivateButton() {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
