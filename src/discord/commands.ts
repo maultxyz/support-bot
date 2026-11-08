@@ -47,11 +47,12 @@ export const commands = [
     .addStringOption((opt) =>
       opt
         .setName("reason")
-        .setDescription("Why the post is being closed (default: Resolved; Added/Rejected are staff only)")
+        .setDescription("Why the post is being closed (default: Resolved; the others are staff only)")
         .addChoices(
           { name: "Resolved: answered or solved", value: "resolved" },
           { name: "Added: fixed or implemented", value: "added" },
           { name: "Rejected: won't be done", value: "rejected" },
+          { name: "Stale: no reply from the author, no resolution", value: "stale" },
         ),
     )
     .addBooleanOption((opt) =>
@@ -194,6 +195,11 @@ export const commands = [
         .addSubcommand((sub) => sub.setName("off").setDescription("Stop closing inactive posts")),
     )
     .addSubcommand((sub) => sub.setName("show").setDescription("Show the current bot configuration")),
+
+  new SlashCommandBuilder()
+    .setName("lock-closed")
+    .setDescription("Lock every closed support post, so only its author or staff can reopen it (staff only)")
+    .setContexts(InteractionContextType.Guild),
 
   new SlashCommandBuilder()
     .setName("stats")

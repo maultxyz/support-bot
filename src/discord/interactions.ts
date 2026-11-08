@@ -12,20 +12,23 @@ import { config, type IssueKind } from "../config.js";
 import { links, posts } from "../db.js";
 import { getIssue } from "../github.js";
 import { createIssueForThread, linkExistingIssue, resolveThread, SyncError, unlinkThread } from "../sync.js";
-import { INACTIVE_REASON, reactivatePost } from "../tracking.js";
+import { reactivatePost } from "../tracking.js";
 import { handleAnnounceCommand, handleAnnounceComponent, handleAnnounceModal } from "./announce.js";
 import { handleAddDetailsButton, handleDetailsModal } from "./details.js";
 import { handleFaqAnswerButton, handleFaqAnswerPick, handleFaqAutocomplete, handleFaqMergeButton } from "./faq.js";
 import { handleFaqCommand, handleFaqPanelComponent, handleFaqPanelModal } from "./faq-panel.js";
+import { handleLockClosedCommand } from "./lock-closed.js";
 import { handleDetailQuestionsModal, handleSetupCommand } from "./setup.js";
 import { handleStatsCommand } from "./stats.js";
 import {
   asForumThread,
+  CLOSE_TAG_NAMES,
   ComponentIds,
   Colors,
   isStaff,
   KIND_LABEL,
   linkEmbed,
+  reactivateButton,
   RESOLVE_REASONS,
   resolveReasonPicker,
   setTopicTags,
@@ -69,7 +72,10 @@ export async function handleInteraction(interaction: Interaction) {
       else if (interaction.commandName === "announce" && interaction.inCachedGuild()) await handleAnnounceCommand(interaction);
       else if (interaction.commandName === "issue") await handleIssueCommand(interaction);
       else if (interaction.commandName === "resolve") await handleResolve(interaction);
-      else if (interaction.commandName === "stats" && interaction.inCachedGuild()) {
+      else if (interaction.commandName === "lock-closed" && interaction.inCachedGuild()) {
+        requireStaff(interaction, "Only staff can lock closed posts.");
+        await handleLockClosedCommand(interaction);
+      } else if (interaction.commandName === "stats" && interaction.inCachedGuild()) {
         requireStaff(interaction, "Only staff can see support stats.");
         await handleStatsCommand(interaction);
       } else if (interaction.commandName === "faq" && interaction.inCachedGuild()) {
@@ -259,13 +265,11 @@ async function handleResolve(interaction: ChatInputCommandInteraction | ButtonIn
 
   const options = interaction.isChatInputCommand() ? interaction.options : null;
   const reason = (options?.getString("reason") as ResolveReason | null) ?? "resolved";
-  if (reason !== "resolved" && !staff) throw new SyncError("Only staff can close a post as Added or Rejected.");
+  if (reason !== "resolved" && !staff) throw new SyncError("Only staff can close a post as Added, Rejected, or Stale.");
   const closeIssue = staff && (options?.getBoolean("close_issue") ?? true);
 
   await interaction.deferReply();
-  await resolvePost(thread, interaction.user, reason, closeIssue, (embed) =>
-    interaction.editReply({ embeds: [embed] }),
-  );
+  await resolvePost(thread, interaction.user, reason, closeIssue, (message) => interaction.editReply(message));
 }
 
 /** A reason button from the staff picker. */
@@ -276,16 +280,14 @@ async function handleResolveAs(interaction: ButtonInteraction) {
   if (!(reason in RESOLVE_REASONS)) return;
 
   await interaction.deferUpdate();
-  await resolvePost(thread, interaction.user, reason as ResolveReason, true, (embed) =>
-    thread.send({ embeds: [embed] }),
-  );
+  await resolvePost(thread, interaction.user, reason as ResolveReason, true, (message) => thread.send(message));
   await interaction.editReply({
     content: `Closed as **${RESOLVE_REASONS[reason as ResolveReason].label}**.`,
     components: [],
   });
 }
 
-/** The "Reactivate" button on a post the bot closed for inactivity. */
+/** The "Reactivate" button on a closed post. Closed posts are locked, so this is how the author reopens one. */
 async function handleReactivate(interaction: ButtonInteraction) {
   const { thread } = requireForumThread(interaction);
   if (!isStaff(interaction) && interaction.user.id !== thread.ownerId) {
@@ -295,9 +297,9 @@ async function handleReactivate(interaction: ButtonInteraction) {
   const components = withoutComponent(interaction.message, ComponentIds.reactivate);
   await interaction.deferUpdate();
 
-  // Already reopened by a message, or closed again for another reason since.
-  if (posts.get(thread.id)?.closeReason !== INACTIVE_REASON) {
-    await interaction.followUp({ content: "This post isn't closed for inactivity anymore.", flags: MessageFlags.Ephemeral });
+  // Already reopened, e.g. by staff.
+  if (!posts.get(thread.id)?.closedAt) {
+    await interaction.followUp({ content: "This post isn't closed anymore.", flags: MessageFlags.Ephemeral });
     // Messages in a closed post can't be edited, so the button only goes away if the post is open.
     if (!thread.archived) await interaction.editReply({ components }).catch(() => {});
     return;
@@ -322,32 +324,40 @@ async function resolvePost(
   actor: User,
   reason: ResolveReason,
   closeIssue: boolean,
-  announce: (embed: EmbedBuilder) => Promise<unknown>,
+  announce: (message: { embeds: EmbedBuilder[]; components: ReturnType<typeof reactivateButton>[] }) => Promise<unknown>,
 ) {
   const info = RESOLVE_REASONS[reason];
   const { link, closedIssue, status } = await resolveThread(thread, actor, {
-    closeIssue,
-    reason: info.closeAs,
+    closeIssue: closeIssue && info.closeAs !== null,
+    reason: info.closeAs ?? "completed",
     label: info.label,
   });
 
   const lines = [`Closed as **${info.label}** by ${actor}.`];
   if (closedIssue && link) lines.push(`Closed [${link.repo}#${link.issueNumber}](${link.issueUrl}).`);
-  lines.push("Send a message here if you need to reopen it.");
-  await announce(
-    new EmbedBuilder()
-      .setColor(info.color)
-      .setTitle(`${info.emoji} ${info.label}`)
-      .setDescription(lines.join("\n")),
+  lines.push(
+    "",
+    "🔒 Only the person who opened this post or staff can reopen it, with the **Reactivate** button below.",
+    `Have a different question? Create a new post in <#${thread.parentId}>.`,
   );
+  await announce({
+    embeds: [
+      new EmbedBuilder()
+        .setColor(info.color)
+        .setTitle(`${info.emoji} ${info.label}`)
+        .setDescription(lines.join("\n")),
+    ],
+    components: [reactivateButton()],
+  });
 
   posts.markClosed(thread.id, reason);
   await updateThread(thread, {
-    // Added/Rejected replace the status tag. Resolved keeps a still-open issue's Pending tag.
+    // Added/Rejected replace the status tag. Resolved/Stale keep a still-open issue's Pending tag.
     status: info.status ?? (link && !closedIssue ? status : null),
-    addTags: info.status ? [] : [config.RESOLVED_TAG_NAME],
-    removeTags: info.status ? [config.RESOLVED_TAG_NAME] : [],
+    addTags: info.tag ? [info.tag] : [],
+    removeTags: CLOSE_TAG_NAMES.filter((name) => name !== info.tag),
     archived: true,
+    locked: true,
     reason: `Closed as ${info.label} by ${actor.username}`,
   });
 }

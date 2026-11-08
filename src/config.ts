@@ -19,6 +19,7 @@ const schema = z.object({
   DISCORD_TOKEN: z.string().min(1),
   OPEN_TAG_NAME: z.string().default("Open"),
   RESOLVED_TAG_NAME: z.string().default("Resolved"),
+  STALE_TAG_NAME: z.string().default("Stale"),
   PENDING_TAG_NAME: z.string().default("Pending"),
   ADDED_TAG_NAME: z.string().default("Added"),
   REJECTED_TAG_NAME: z.string().default("Rejected"),

@@ -11,6 +11,7 @@ import {
 import { config, type IssueKind } from "./config.js";
 import { guildSettings, links, posts } from "./db.js";
 import {
+  CLOSE_TAG_NAMES,
   Colors,
   ensureOpen,
   isStaffMember,
@@ -40,8 +41,9 @@ export function trackPost(thread: AnyThreadChannel, kind: IssueKind) {
 export const INACTIVE_REASON = "inactive";
 
 /**
- * Records replies in a tracked post from its author or from staff. An author writing in a post that
- * was closed for inactivity reopens it; Discord has already unarchived it by then.
+ * Records replies in a tracked post from its author or from staff. Closed posts are locked, so only staff
+ * can still write in one (or the author, in posts closed before locking); Discord has already unarchived
+ * it by then, so the post is reopened properly.
  */
 export async function recordReply(message: Message) {
   if (message.author.bot || message.system || !message.channel.isThread()) return;
@@ -50,10 +52,12 @@ export async function recordReply(message: Message) {
 
   if (message.author.id === post.authorId) {
     posts.markAuthorReply(post.threadId, message.createdTimestamp);
-    if (post.closeReason === INACTIVE_REASON) await reactivatePost(message.channel, message.author);
   } else if (message.member && isStaffMember(message.member, message.channel)) {
     posts.markStaffReply(post.threadId, message.createdTimestamp);
+  } else {
+    return;
   }
+  if (post.closedAt) await reactivatePost(message.channel, message.author);
 }
 
 /** Reopens a post closed for inactivity and gives its author a fresh window to reply. */
@@ -61,8 +65,9 @@ export async function reactivatePost(thread: AnyThreadChannel, actor: User) {
   posts.markReopened(thread.id);
   posts.markAuthorReply(thread.id);
   await updateThread(thread, {
-    removeTags: [config.RESOLVED_TAG_NAME],
+    removeTags: CLOSE_TAG_NAMES,
     archived: false,
+    locked: false,
     reason: `Reactivated by ${actor.username}`,
   });
 }
@@ -174,7 +179,8 @@ async function closeInactivePost(thread: AnyThreadChannel, afterMins: number) {
         .setTitle("💤 Closed for inactivity")
         .setDescription(
           `There's been no reply here for ${formatDuration(afterMins * 60_000)} since the team last answered, ` +
-            "so this post has been closed.\n\nStill need help? Press **Reactivate** or send a message here.",
+            "so this post has been closed.\n\nStill need help? Press **Reactivate** (only the person who opened this post or staff can). " +
+            `Have a different question? Create a new post in <#${thread.parentId}>.`,
         ),
     ],
     components: [reactivateButton()],
@@ -184,6 +190,7 @@ async function closeInactivePost(thread: AnyThreadChannel, afterMins: number) {
   await updateThread(thread, {
     addTags: [config.RESOLVED_TAG_NAME],
     archived: true,
+    locked: true,
     reason: "No reply from the author",
   });
 }

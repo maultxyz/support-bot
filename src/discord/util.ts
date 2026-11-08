@@ -101,19 +101,34 @@ export const STATUS_TAGS: Record<PostStatus, string> = {
   REJECTED: config.REJECTED_TAG_NAME,
 };
 
-export type ResolveReason = "resolved" | "added" | "rejected";
+export type ResolveReason = "resolved" | "added" | "rejected" | "stale";
 
-/** Why a post was closed. Each reason is shown as a tag and decides how a linked issue is closed. */
+/** Closing tags that aren't GitHub statuses; a post has at most one, and reopening it removes it. */
+export const CLOSE_TAG_NAMES = [config.RESOLVED_TAG_NAME, config.STALE_TAG_NAME];
+
+/**
+ * Why a post was closed. Each reason is shown as a tag (a status tag, or `tag`) and decides how a
+ * linked issue is closed; `closeAs: null` leaves the issue open.
+ */
 export const RESOLVE_REASONS: Record<
   ResolveReason,
-  { label: string; description: string; emoji: string; color: number; status: PostStatus | null; closeAs: "completed" | "not_planned" }
+  {
+    label: string;
+    description: string;
+    emoji: string;
+    color: number;
+    status: PostStatus | null;
+    tag?: string;
+    closeAs: "completed" | "not_planned" | null;
+  }
 > = {
   resolved: {
     label: "Resolved",
     description: "Question answered or problem solved",
     emoji: "✅",
     color: Colors.success,
-    status: null, // uses the Resolved tag
+    status: null,
+    tag: config.RESOLVED_TAG_NAME,
     closeAs: "completed",
   },
   added: {
@@ -132,10 +147,20 @@ export const RESOLVE_REASONS: Record<
     status: "REJECTED",
     closeAs: "not_planned",
   },
+  stale: {
+    label: "Stale",
+    description: "No reply from the author, no resolution",
+    emoji: "🕸️",
+    color: Colors.muted,
+    status: null,
+    tag: config.STALE_TAG_NAME,
+    // The conversation went quiet; that says nothing about whether the linked issue is still valid.
+    closeAs: null,
+  },
 };
 
 /** Staff-only picker shown when staff press "Mark resolved". */
-/** Shown on the message that closes an inactive post. */
+/** Shown on the message that closes a post; only its author or staff can use it. */
 export function reactivateButton() {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
@@ -153,7 +178,12 @@ export function resolveReasonPicker() {
         .setCustomId(`${ComponentIds.resolveAs}${reason}`)
         .setLabel(`${info.label}: ${info.description}`)
         .setEmoji(info.emoji)
-        .setStyle(reason === "rejected" ? ButtonStyle.Danger : reason === "added" ? ButtonStyle.Primary : ButtonStyle.Success),
+        .setStyle(
+          reason === "rejected" ? ButtonStyle.Danger
+          : reason === "added" ? ButtonStyle.Primary
+          : reason === "stale" ? ButtonStyle.Secondary
+          : ButtonStyle.Success,
+        ),
     ),
   );
 }
@@ -179,6 +209,8 @@ export interface ThreadUpdate {
   removeTags?: string[];
   /** `true` closes the post, `false` reopens it. */
   archived?: boolean;
+  /** `true` stops members without Manage Threads from posting in or reopening the post. */
+  locked?: boolean;
   reason?: string;
 }
 
@@ -197,15 +229,19 @@ export async function updateThread(thread: AnyThreadChannel, update: ThreadUpdat
   const add = tagIds(thread, addNames);
   const remove = tagIds(thread, removeNames);
   const current = thread.appliedTags;
+  const openId = supportOpenTagId(thread);
   // Discord allows at most 5 tags per post; never drop the author's own tags to make room.
-  const next = [...current.filter((id) => !remove.includes(id))];
+  // Open steps aside first so it can't take the slot a status/Resolved tag needs; syncOpenTag puts it back if it still applies.
+  const next = current.filter((id) => !remove.includes(id) && id !== openId);
   for (const id of add) if (!next.includes(id) && next.length < 5) next.push(id);
-  syncOpenTag(thread, next);
+  if (openId) syncOpenTag(thread, next, openId);
   if (next.length !== current.length || next.some((id) => !current.includes(id))) edit.appliedTags = next;
+
+  if (update.locked !== undefined && update.locked !== (thread.locked ?? false)) edit.locked = update.locked;
 
   let archived = thread.archived ?? false;
   // An archived post can only be edited by a request that also reopens it.
-  if (archived && edit.appliedTags && update.archived !== false) {
+  if (archived && Object.keys(edit).length && update.archived !== false) {
     await thread.setArchived(false, update.reason);
     archived = false;
   }
@@ -215,14 +251,17 @@ export async function updateThread(thread: AnyThreadChannel, update: ThreadUpdat
 }
 
 /** Keeps a support post tagged Open until a status or Resolved tag replaces it. */
-function syncOpenTag(thread: AnyThreadChannel, tags: string[]) {
-  if (asForumThread(thread)?.kind !== "support") return;
-  const [openId] = tagIds(thread, [config.OPEN_TAG_NAME]);
-  if (!openId) return;
+function syncOpenTag(thread: AnyThreadChannel, tags: string[], openId: string) {
   const closingIds = tagIds(thread, CLOSING_TAG_NAMES);
   const index = tags.indexOf(openId);
   if (index !== -1) tags.splice(index, 1);
   if (!tags.some((id) => closingIds.includes(id)) && tags.length < 5) tags.push(openId);
+}
+
+/** The forum's Open tag, if this is a support post (other posts never get it). */
+function supportOpenTagId(thread: AnyThreadChannel) {
+  if (asForumThread(thread)?.kind !== "support") return undefined;
+  return tagIds(thread, [config.OPEN_TAG_NAME])[0];
 }
 
 /** Unarchives a thread so the bot can post in it and edit its tags. */
@@ -246,7 +285,7 @@ export function linkEmbed(link: IssueLink, title: string) {
 }
 
 /** Tags the bot manages itself; everything else non-moderated in a forum is a topic tag. */
-const CLOSING_TAG_NAMES = [...Object.values(STATUS_TAGS), config.RESOLVED_TAG_NAME];
+const CLOSING_TAG_NAMES = [...Object.values(STATUS_TAGS), ...CLOSE_TAG_NAMES];
 const BOT_TAG_NAMES = [...CLOSING_TAG_NAMES, config.OPEN_TAG_NAME].map((name) => name.toLowerCase());
 
 /** Discord allows 5 tags per post; leave one slot for the status/resolved tag. */

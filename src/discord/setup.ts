@@ -36,6 +36,7 @@ const BOT_TAGS = [
   { name: config.ADDED_TAG_NAME, moderated: true },
   { name: config.REJECTED_TAG_NAME, moderated: true },
   { name: config.RESOLVED_TAG_NAME, moderated: false },
+  { name: config.STALE_TAG_NAME, moderated: true },
 ];
 
 /** Applied to new support posts until they're linked to an issue or closed. */

@@ -1,7 +1,7 @@
 import { EmbedBuilder, type AnyThreadChannel, type Client } from "discord.js";
 import { config } from "./config.js";
 import { links, posts, type IssueLink } from "./db.js";
-import { Colors, ensureOpen, issueStatus, truncate, updateThread } from "./discord/util.js";
+import { CLOSE_TAG_NAMES, Colors, ensureOpen, issueStatus, truncate, updateThread } from "./discord/util.js";
 import { getIssueCloser, repoKey, resolveShippedIssues, SYNC_MARKER, type IssueCloser } from "./github.js";
 import { consumeExpectedEvent, logWarning } from "./sync.js";
 
@@ -140,7 +140,7 @@ const onIssueReopened: Handler = async (thread, _link, { issue, sender }) => {
   posts.markReopened(thread.id);
   await updateThread(thread, {
     status: "PENDING",
-    removeTags: [config.RESOLVED_TAG_NAME],
+    removeTags: CLOSE_TAG_NAMES,
     archived: false,
     reason: `GitHub issue #${issue.number} reopened`,
   });
