@@ -89,6 +89,8 @@ addColumn("forums", "repo", "TEXT");
 // JSON array of questions; NULL means the defaults for the forum's kind.
 addColumn("forums", "detail_questions", "TEXT");
 addColumn("faq_entries", "position", "INTEGER");
+// JSON the /announce builder reopens the announcement from; NULL for ones posted as embeds before it existed.
+addColumn("announcements", "content", "TEXT");
 
 export interface IssueLink {
   threadId: string;
@@ -395,15 +397,17 @@ export interface Announcement {
   channelId: string;
   createdBy: string;
   createdAt: number;
+  content: string | null;
 }
 
 const announcementStatements = {
   get: db.prepare(`
     SELECT message_id AS messageId, guild_id AS guildId, channel_id AS channelId,
-           created_by AS createdBy, created_at AS createdAt
+           created_by AS createdBy, created_at AS createdAt, content
     FROM announcements WHERE message_id = ?`),
   insert: db.prepare(`
-    INSERT INTO announcements (message_id, guild_id, channel_id, created_by, created_at) VALUES (?, ?, ?, ?, ?)`),
+    INSERT INTO announcements (message_id, guild_id, channel_id, created_by, created_at, content) VALUES (?, ?, ?, ?, ?, ?)`),
+  setContent: db.prepare(`UPDATE announcements SET content = ? WHERE message_id = ?`),
   remove: db.prepare(`DELETE FROM announcements WHERE message_id = ?`),
 };
 
@@ -419,7 +423,11 @@ export const announcements = {
       announcement.channelId,
       announcement.createdBy,
       Date.now(),
+      announcement.content,
     );
+  },
+  setContent(messageId: string, content: string) {
+    announcementStatements.setContent.run(content, messageId);
   },
   remove(messageId: string) {
     announcementStatements.remove.run(messageId);
