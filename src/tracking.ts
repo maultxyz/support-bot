@@ -179,7 +179,8 @@ async function closeInactivePost(thread: AnyThreadChannel, afterMins: number) {
         .setTitle("💤 Closed for inactivity")
         .setDescription(
           `There's been no reply here for ${formatDuration(afterMins * 60_000)} since the team last answered, ` +
-            "so this post has been closed.\n\nStill need help? Press **Reactivate** (only the person who opened this post or staff can). " +
+            "so this post has been closed and locked.\n\nStill need help? If you opened this post, run `/reactivate` in any other " +
+            "channel and pick it. Staff can press **Reactivate** below. " +
             `Have a different question? Create a new post in <#${thread.parentId}>.`,
         ),
     ],

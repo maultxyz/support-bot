@@ -62,6 +62,18 @@ export const commands = [
     ),
 
   new SlashCommandBuilder()
+    .setName("reactivate")
+    .setDescription("Reopen one of your closed posts (run this outside the post, which is locked)")
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((opt) =>
+      opt
+        .setName("post")
+        .setDescription("The closed post: pick one of yours from the suggestions, or paste a link to it")
+        .setRequired(true)
+        .setAutocomplete(true),
+    ),
+
+  new SlashCommandBuilder()
     .setName("setup")
     .setDescription("Configure the support bot")
     .setContexts(InteractionContextType.Guild)

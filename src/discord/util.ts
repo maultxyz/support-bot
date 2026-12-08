@@ -163,7 +163,8 @@ export const RESOLVE_REASONS: Record<
 /** Lines on a closing message saying who can reopen the post (closed posts are locked) and where to ask instead. */
 export function reopenNoticeLines(thread: AnyThreadChannel) {
   return [
-    "🔒 Only the person who opened this post or staff can reopen it, with the **Reactivate** button below.",
+    "🔒 This post is locked. If you opened it and still need help, run `/reactivate` in any other channel and pick this post.",
+    "Staff can reopen it with the **Reactivate** button below.",
     `Have a different question? Create a new post in <#${thread.parentId}>.`,
   ];
 }
@@ -176,7 +177,7 @@ export function hasComponent(message: Message, customId: string) {
   });
 }
 
-/** Shown on the message that closes a post; only its author or staff can use it. */
+/** Shown on the message that closes a post. The post is locked, so Discord only lets staff press it; authors use `/reactivate`. */
 export function reactivateButton() {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()

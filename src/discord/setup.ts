@@ -321,7 +321,7 @@ async function enableAutoClose(interaction: ChatInputCommandInteraction<"cached"
   await interaction.reply({
     content:
       `Support posts will close when staff replied last and the author hasn't answered for ` +
-      `**${formatDuration(minutes * 60_000)}**. The closing message has a **Reactivate** button.\n` +
+      `**${formatDuration(minutes * 60_000)}**. The author can reopen theirs with \`/reactivate\`.\n` +
       "-# Posts linked to a GitHub issue are left alone.",
     flags: MessageFlags.Ephemeral,
   });

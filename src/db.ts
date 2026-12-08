@@ -282,6 +282,8 @@ const postStatements = {
       AND (last_author_at IS NULL OR last_author_at < last_staff_at)
       AND thread_id NOT IN (SELECT thread_id FROM issue_links)`),
   active: db.prepare(`${POST_SELECT} WHERE guild_id = ? AND (created_at >= ? OR closed_at >= ? OR closed_at IS NULL)`),
+  closedBy: db.prepare(`
+    ${POST_SELECT} WHERE guild_id = ? AND author_id = ? AND closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 10`),
 };
 
 /** Posts in managed forums, tracked from when they're created. Feeds unanswered alerts and /stats. */
@@ -337,6 +339,10 @@ export const posts = {
   /** Posts created or closed since `since`, plus every post that's still open. */
   activeSince(guildId: string, since: number) {
     return postStatements.active.all(guildId, since, since) as unknown as Post[];
+  },
+  /** A member's closed posts, most recently closed first (at most 10). */
+  closedBy(guildId: string, authorId: string) {
+    return postStatements.closedBy.all(guildId, authorId) as unknown as Post[];
   },
 };
 

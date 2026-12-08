@@ -18,6 +18,12 @@ import { handleAddDetailsButton, handleDetailsModal } from "./details.js";
 import { handleFaqAnswerButton, handleFaqAnswerPick, handleFaqAutocomplete, handleFaqMergeButton } from "./faq.js";
 import { handleFaqCommand, handleFaqPanelComponent, handleFaqPanelModal } from "./faq-panel.js";
 import { handleLockClosedCommand } from "./lock-closed.js";
+import {
+  announceReactivated,
+  handleReactivateAutocomplete,
+  handleReactivateCommand,
+  isClosedPost,
+} from "./reactivate.js";
 import { handleDetailQuestionsModal, handleSetupCommand } from "./setup.js";
 import { handleStatsCommand } from "./stats.js";
 import {
@@ -46,6 +52,10 @@ export async function handleInteraction(interaction: Interaction) {
     if (interaction.commandName === "faq" && interaction.inCachedGuild()) {
       // Suggestions that fail just come up empty; the command itself reports errors.
       await handleFaqAutocomplete(interaction).catch((error) => console.error("FAQ autocomplete failed:", error));
+    } else if (interaction.commandName === "reactivate" && interaction.inCachedGuild()) {
+      await handleReactivateAutocomplete(interaction).catch((error) =>
+        console.error("Reactivate autocomplete failed:", error),
+      );
     }
     return;
   }
@@ -73,7 +83,9 @@ export async function handleInteraction(interaction: Interaction) {
       else if (interaction.commandName === "announce" && interaction.inCachedGuild()) await handleAnnounceCommand(interaction);
       else if (interaction.commandName === "issue") await handleIssueCommand(interaction);
       else if (interaction.commandName === "resolve") await handleResolve(interaction);
-      else if (interaction.commandName === "lock-closed" && interaction.inCachedGuild()) {
+      else if (interaction.commandName === "reactivate" && interaction.inCachedGuild()) {
+        await handleReactivateCommand(interaction);
+      } else if (interaction.commandName === "lock-closed" && interaction.inCachedGuild()) {
         requireStaff(interaction, "Only staff can lock closed posts.");
         await handleLockClosedCommand(interaction);
       } else if (interaction.commandName === "stats" && interaction.inCachedGuild()) {
@@ -288,7 +300,10 @@ async function handleResolveAs(interaction: ButtonInteraction) {
   });
 }
 
-/** The "Reactivate" button on a closed post. Closed posts are locked, so this is how the author reopens one. */
+/**
+ * The "Reactivate" button on a closed post. Closed posts are locked, and Discord only lets members with
+ * Manage Threads press buttons in a locked post, so in practice this is for staff; authors use `/reactivate`.
+ */
 async function handleReactivate(interaction: ButtonInteraction) {
   const { thread } = requireForumThread(interaction);
   if (!isStaff(interaction) && interaction.user.id !== thread.ownerId) {
@@ -298,8 +313,8 @@ async function handleReactivate(interaction: ButtonInteraction) {
   const components = withoutComponent(interaction.message, ComponentIds.reactivate);
   await interaction.deferUpdate();
 
-  // Already reopened, e.g. by staff. Posts closed before the bot tracked them have no record, but are locked.
-  if (!posts.get(thread.id)?.closedAt && !thread.locked) {
+  // Already reopened, e.g. by staff.
+  if (!isClosedPost(thread)) {
     await interaction.followUp({ content: "This post isn't closed anymore.", flags: MessageFlags.Ephemeral });
     // Messages in a closed post can't be edited, so the button only goes away if the post is open.
     if (!thread.archived) await interaction.editReply({ components }).catch(() => {});
@@ -308,15 +323,7 @@ async function handleReactivate(interaction: ButtonInteraction) {
 
   await reactivatePost(thread, interaction.user);
   await interaction.editReply({ components });
-  await thread.send({
-    embeds: [
-      new EmbedBuilder()
-        .setColor(Colors.success)
-        .setTitle("🔄 Reactivated")
-        .setDescription(`Reopened by ${interaction.user}. The team will take another look.`),
-    ],
-    allowedMentions: { parse: [] },
-  });
+  await announceReactivated(thread, interaction.user);
 }
 
 /** Closes the linked issue if asked, announces the outcome, then tags and closes the post. */
