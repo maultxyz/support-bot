@@ -447,7 +447,9 @@ export function welcomeMessage(
     .setTitle(kind === "support" ? "Thanks for reaching out!" : "Thanks for the suggestion!")
     .setDescription(
       kind === "support"
-        ? "A team member will be with you soon. Please include any error messages, screenshots, " +
+        ? "This is a community support forum. We respond as our time allows, so a reply may take a while. " +
+            "Thank you for your patience.\n\n" +
+            "To help us help you faster, please include any error messages, screenshots, " +
             "and steps to reproduce if you haven't already.\n\n" +
             "Once your problem is solved, press **Mark resolved** or use `/resolve`."
         : "The team will review your request. Other members can show support by reacting to the post.\n\n" +
