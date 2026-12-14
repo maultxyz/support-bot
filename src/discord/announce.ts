@@ -113,14 +113,15 @@ function saveDraft(draft: Omit<Draft, "expiry">) {
   drafts.set(draft.id, { ...draft, expiry });
 }
 
-/** `/announce post` and `/announce edit`: open a builder (only visible to the staff member) with a live preview. */
+/**
+ * `/announce post` and `/announce edit`: open a builder (only visible to the staff member) with a live preview.
+ * Callers check that the user is staff.
+ */
 export async function handleAnnounceCommand(interaction: ChatInputCommandInteraction<"cached">) {
-  if (!isStaff(interaction)) throw new SyncError("Only staff can post announcements.");
-
   if (interaction.options.getSubcommand() === "edit") {
     const { message, stored } = await findAnnouncement(interaction);
     checkPermissions(interaction.member, message.channel as AnnounceChannel, { files: false, ping: null });
-    const content = stored ? withAttachmentUrls(JSON.parse(stored) as AnnouncementContent, message) : fromEmbed(message);
+    const content = withAttachmentUrls(JSON.parse(stored) as AnnouncementContent, message);
     if (textLength(content) > MAX_TEXT_LENGTH) {
       throw new SyncError("That announcement has too much text for the builder. Shorten it in a new `/announce post`.");
     }
@@ -173,9 +174,13 @@ async function findAnnouncement(interaction: ChatInputCommandInteraction<"cached
     throw new SyncError("The channel that announcement was in no longer exists.");
   }
   const message = await channel.messages.fetch(record.messageId).catch(() => null);
-  if (!message || (!record.content && !message.embeds[0])) {
+  if (!message) {
     announcements.remove(record.messageId);
     throw new SyncError("That announcement was deleted.");
+  }
+  // Announcements from before the builder were plain embeds, with nothing stored to reopen them from.
+  if (!record.content) {
+    throw new SyncError("That announcement is too old to open in the builder. Post a new one with `/announce post`.");
   }
   return { message, stored: record.content };
 }
@@ -195,35 +200,6 @@ function withAttachmentUrls(content: AnnouncementContent, message: Message<true>
         block.type === "media" ? { ...block, urls: block.urls.map(resolve).filter((url) => url !== undefined) } : block,
       )
       .filter((block) => block.type !== "media" || block.urls.length > 0),
-  };
-}
-
-/** Announcements posted before the builder used blocks were embeds; this turns one into blocks. */
-function fromEmbed(message: Message<true>): AnnouncementContent {
-  const embed = message.embeds[0]!;
-  const blocks: Block[] = [];
-  if (embed.description) blocks.push({ type: "text", text: embed.description });
-  const fields = embed.fields.map((field) => `**${field.name}**\n${field.value}`).join("\n\n");
-  if (fields) blocks.push({ type: "text", text: fields });
-  if (embed.image) blocks.push({ type: "media", urls: [embed.image.url] });
-
-  const author = embed.author && (embed.author.url ? `[${embed.author.name}](${embed.author.url})` : embed.author.name);
-  let thumbnail = embed.thumbnail?.url;
-  // A thumbnail sits next to the title, so without one it becomes the first image instead.
-  if (thumbnail && !embed.title && !author) {
-    blocks.unshift({ type: "media", urls: [thumbnail] });
-    thumbnail = undefined;
-  }
-  return {
-    color: embed.color ?? undefined,
-    author: author || undefined,
-    title: embed.title ?? undefined,
-    url: embed.url ?? undefined,
-    thumbnail,
-    blocks,
-    footer: embed.footer?.text,
-    timestamp: Boolean(embed.timestamp),
-    ping: message.content || undefined,
   };
 }
 
@@ -828,11 +804,8 @@ async function sendAnnouncement(
 }
 
 async function editAnnouncement(message: Message<true>, { content, components, files, keep }: FinalMessage) {
-  // Announcements posted as embeds are switched over, which needs their text and embeds cleared.
-  const convert = message.flags.has(MessageFlags.IsComponentsV2) ? {} : { content: null, embeds: [] };
   // Listing the attachments to keep drops ones the announcement no longer uses.
   const edited = await message.edit({
-    ...convert,
     components,
     files,
     attachments: keep,

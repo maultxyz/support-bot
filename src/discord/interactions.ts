@@ -3,39 +3,41 @@ import {
   MessageFlags,
   type ButtonInteraction,
   type AnyThreadChannel,
+  type BaseInteraction,
   type ChatInputCommandInteraction,
   type Interaction,
   type StringSelectMenuInteraction,
   type User,
 } from "discord.js";
-import { config, type IssueKind } from "../config.js";
+import type { IssueKind } from "../config.js";
 import { links, posts } from "../db.js";
 import { getIssue } from "../github.js";
-import { createIssueForThread, linkExistingIssue, resolveThread, SyncError, unlinkThread } from "../sync.js";
-import { reactivatePost } from "../tracking.js";
+import {
+  assertUnlinked,
+  createIssueForThread,
+  linkExistingIssue,
+  resolveThread,
+  SyncError,
+  unlinkThread,
+} from "../sync.js";
 import { handleAnnounceCommand, handleAnnounceComponent, handleAnnounceModal } from "./announce.js";
 import { handleAddDetailsButton, handleDetailsModal } from "./details.js";
-import { handleFaqAnswerButton, handleFaqAnswerPick, handleFaqAutocomplete, handleFaqMergeButton } from "./faq.js";
+import { handleFaqAutocomplete, handleFaqMergeButton } from "./faq.js";
 import { handleFaqCommand, handleFaqPanelComponent, handleFaqPanelModal } from "./faq-panel.js";
-import { handleLockClosedCommand } from "./lock-closed.js";
-import {
-  announceReactivated,
-  handleReactivateAutocomplete,
-  handleReactivateCommand,
-  isClosedPost,
-} from "./reactivate.js";
+import { handleNotesCommand, handleNotesComponent, handleNotesContextMenu, handleNotesModal } from "./notes.js";
+import { handleReactivateAutocomplete, handleReactivateButton, handleReactivateCommand } from "./reactivate.js";
 import { handleDetailQuestionsModal, handleSetupCommand } from "./setup.js";
 import { handleStatsCommand } from "./stats.js";
 import {
   asForumThread,
+  canManagePost,
   CLOSE_TAG_NAMES,
+  closingNotice,
   ComponentIds,
   Colors,
   isStaff,
   KIND_LABEL,
   linkEmbed,
-  reactivateButton,
-  reopenNoticeLines,
   RESOLVE_REASONS,
   resolveReasonPicker,
   setTopicTags,
@@ -46,6 +48,17 @@ import {
 } from "./util.js";
 
 type ThreadInteraction = ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction;
+
+/** Commands only staff can run, and what everyone else is told. They're visible to all so staff roles can use them. */
+const STAFF_COMMANDS: Record<
+  string,
+  { run: (interaction: ChatInputCommandInteraction<"cached">) => Promise<unknown>; denied: string }
+> = {
+  announce: { run: handleAnnounceCommand, denied: "Only staff can post announcements." },
+  faq: { run: handleFaqCommand, denied: "Only staff can use the FAQ." },
+  notes: { run: handleNotesCommand, denied: "Only staff can use notes." },
+  stats: { run: handleStatsCommand, denied: "Only staff can see support stats." },
+};
 
 export async function handleInteraction(interaction: Interaction) {
   if (interaction.isAutocomplete()) {
@@ -62,6 +75,7 @@ export async function handleInteraction(interaction: Interaction) {
 
   if (
     !interaction.isChatInputCommand() &&
+    !interaction.isUserContextMenuCommand() &&
     !interaction.isButton() &&
     !interaction.isStringSelectMenu() &&
     !interaction.isModalSubmit()
@@ -77,32 +91,38 @@ export async function handleInteraction(interaction: Interaction) {
       else if (interaction.customId.startsWith(ComponentIds.setupDetails)) await handleDetailQuestionsModal(interaction);
       else if (interaction.customId.startsWith(ComponentIds.faqForm) || interaction.customId.startsWith(ComponentIds.faq)) {
         await handleFaqPanelModal(interaction);
-      }
+      } else if (interaction.customId.startsWith(ComponentIds.notes)) await handleNotesModal(interaction);
+    } else if (interaction.isUserContextMenuCommand()) {
+      // "View notes" in a member's right-click menu, the only context menu command.
+      if (!interaction.inCachedGuild()) return;
+      requireStaff(interaction, STAFF_COMMANDS.notes!.denied);
+      await handleNotesContextMenu(interaction);
     } else if (interaction.isChatInputCommand()) {
-      if (interaction.commandName === "setup" && interaction.inCachedGuild()) await handleSetupCommand(interaction);
-      else if (interaction.commandName === "announce" && interaction.inCachedGuild()) await handleAnnounceCommand(interaction);
-      else if (interaction.commandName === "issue") await handleIssueCommand(interaction);
+      const staffCommand = STAFF_COMMANDS[interaction.commandName];
+      if (interaction.commandName === "issue") await handleIssueCommand(interaction);
       else if (interaction.commandName === "resolve") await handleResolve(interaction);
-      else if (interaction.commandName === "reactivate" && interaction.inCachedGuild()) {
-        await handleReactivateCommand(interaction);
-      } else if (interaction.commandName === "lock-closed" && interaction.inCachedGuild()) {
-        requireStaff(interaction, "Only staff can lock closed posts.");
-        await handleLockClosedCommand(interaction);
-      } else if (interaction.commandName === "stats" && interaction.inCachedGuild()) {
-        requireStaff(interaction, "Only staff can see support stats.");
-        await handleStatsCommand(interaction);
-      } else if (interaction.commandName === "faq" && interaction.inCachedGuild()) {
-        requireStaff(interaction, "Only staff can use the FAQ.");
-        await handleFaqCommand(interaction);
+      else if (!interaction.inCachedGuild()) return;
+      else if (interaction.commandName === "setup") await handleSetupCommand(interaction);
+      else if (interaction.commandName === "reactivate") await handleReactivateCommand(interaction);
+      else if (staffCommand) {
+        requireStaff(interaction, staffCommand.denied);
+        await staffCommand.run(interaction);
       }
     } else if (interaction.customId.startsWith(ComponentIds.announce)) {
       if (interaction.inCachedGuild()) await handleAnnounceComponent(interaction);
     } else if (interaction.customId === ComponentIds.faqAnswer) {
-      if (interaction.isButton() && interaction.inCachedGuild()) await handleFaqAnswerButton(interaction);
-    } else if (interaction.customId === ComponentIds.faqAnswerPick) {
-      if (interaction.isStringSelectMenu() && interaction.inCachedGuild()) await handleFaqAnswerPick(interaction);
+      // The button was retired; say what replaced it and take it off the old welcome message.
+      await interaction.reply({
+        content: "This button was retired. Staff can run `/faq` here and choose an `entry` instead.",
+        flags: MessageFlags.Ephemeral,
+      });
+      await interaction.message
+        .edit({ components: withoutComponent(interaction.message, ComponentIds.faqAnswer) })
+        .catch(() => {});
     } else if (interaction.customId.startsWith(ComponentIds.faqMerge)) {
       if (interaction.isButton() && interaction.inCachedGuild()) await handleFaqMergeButton(interaction);
+    } else if (interaction.customId.startsWith(ComponentIds.notes)) {
+      if (interaction.inCachedGuild()) await handleNotesComponent(interaction);
     } else if (interaction.customId.startsWith(ComponentIds.faq)) {
       if (interaction.inCachedGuild()) await handleFaqPanelComponent(interaction);
     } else if (interaction.isStringSelectMenu()) {
@@ -116,7 +136,7 @@ export async function handleInteraction(interaction: Interaction) {
     } else if (interaction.customId.startsWith(ComponentIds.resolveAs)) {
       await handleResolveAs(interaction);
     } else if (interaction.customId === ComponentIds.reactivate) {
-      await handleReactivate(interaction);
+      await handleReactivateButton(interaction);
     }
   } catch (error) {
     const content =
@@ -137,18 +157,13 @@ function requireForumThread(interaction: ThreadInteraction) {
   return context;
 }
 
-function requireStaff(interaction: ThreadInteraction, message = "Only staff can manage GitHub issues.") {
+function requireStaff(interaction: BaseInteraction, message = "Only staff can manage GitHub issues.") {
   if (!isStaff(interaction)) throw new SyncError(message);
 }
 
 function requireRepo(repo: string | null) {
   if (!repo) throw new SyncError("This forum has no GitHub repo yet. Set one with `/setup forum add`.");
   return repo;
-}
-
-function requireUnlinked(threadId: string) {
-  const link = links.byThread(threadId);
-  if (link) throw new SyncError(`Already tracked as [${link.repo}#${link.issueNumber}](${link.issueUrl}).`);
 }
 
 async function handleIssueCommand(interaction: ChatInputCommandInteraction) {
@@ -161,7 +176,7 @@ async function handleIssueCommand(interaction: ChatInputCommandInteraction) {
 
   switch (subcommand) {
     case "create": {
-      requireUnlinked(thread.id);
+      assertUnlinked(thread.id);
       await interaction.deferReply();
       const type = (interaction.options.getString("type") as IssueKind | null) ?? kind;
       const title = interaction.options.getString("title") ?? undefined;
@@ -170,7 +185,7 @@ async function handleIssueCommand(interaction: ChatInputCommandInteraction) {
       return;
     }
     case "link": {
-      requireUnlinked(thread.id);
+      assertUnlinked(thread.id);
       const target = requireRepo(repo);
       await interaction.deferReply();
       const number = interaction.options.getInteger("number", true);
@@ -220,7 +235,7 @@ async function showStatus(interaction: ChatInputCommandInteraction, threadId: st
 async function handleCreateButton(interaction: ButtonInteraction) {
   const { thread, kind, repo } = requireForumThread(interaction);
   requireStaff(interaction);
-  requireUnlinked(thread.id);
+  assertUnlinked(thread.id);
   const target = requireRepo(repo);
 
   await interaction.deferReply();
@@ -235,7 +250,7 @@ async function handleCreateButton(interaction: ButtonInteraction) {
 
 async function handleTopicSelect(interaction: StringSelectMenuInteraction) {
   const { thread } = requireForumThread(interaction);
-  if (!isStaff(interaction) && interaction.user.id !== thread.ownerId) {
+  if (!canManagePost(interaction, thread)) {
     throw new SyncError("Only the person who opened this post or staff can choose its tags.");
   }
 
@@ -300,39 +315,13 @@ async function handleResolveAs(interaction: ButtonInteraction) {
   });
 }
 
-/**
- * The "Reactivate" button on a closed post. Closed posts are locked, and Discord only lets members with
- * Manage Threads press buttons in a locked post, so in practice this is for staff; authors use `/reactivate`.
- */
-async function handleReactivate(interaction: ButtonInteraction) {
-  const { thread } = requireForumThread(interaction);
-  if (!isStaff(interaction) && interaction.user.id !== thread.ownerId) {
-    throw new SyncError("Only the person who opened this post or staff can reactivate it.");
-  }
-
-  const components = withoutComponent(interaction.message, ComponentIds.reactivate);
-  await interaction.deferUpdate();
-
-  // Already reopened, e.g. by staff.
-  if (!isClosedPost(thread)) {
-    await interaction.followUp({ content: "This post isn't closed anymore.", flags: MessageFlags.Ephemeral });
-    // Messages in a closed post can't be edited, so the button only goes away if the post is open.
-    if (!thread.archived) await interaction.editReply({ components }).catch(() => {});
-    return;
-  }
-
-  await reactivatePost(thread, interaction.user);
-  await interaction.editReply({ components });
-  await announceReactivated(thread, interaction.user);
-}
-
 /** Closes the linked issue if asked, announces the outcome, then tags and closes the post. */
 async function resolvePost(
   thread: AnyThreadChannel,
   actor: User,
   reason: ResolveReason,
   closeIssue: boolean,
-  announce: (message: { embeds: EmbedBuilder[]; components: ReturnType<typeof reactivateButton>[] }) => Promise<unknown>,
+  announce: (message: ReturnType<typeof closingNotice>) => Promise<unknown>,
 ) {
   const info = RESOLVE_REASONS[reason];
   const { link, closedIssue, status } = await resolveThread(thread, actor, {
@@ -343,16 +332,8 @@ async function resolvePost(
 
   const lines = [`Closed as **${info.label}** by ${actor}.`];
   if (closedIssue && link) lines.push(`Closed [${link.repo}#${link.issueNumber}](${link.issueUrl}).`);
-  lines.push("", ...reopenNoticeLines(thread));
-  await announce({
-    embeds: [
-      new EmbedBuilder()
-        .setColor(info.color)
-        .setTitle(`${info.emoji} ${info.label}`)
-        .setDescription(lines.join("\n")),
-    ],
-    components: [reactivateButton()],
-  });
+  const embed = new EmbedBuilder().setColor(info.color).setTitle(`${info.emoji} ${info.label}`);
+  await announce(closingNotice(thread, embed, lines));
 
   posts.markClosed(thread.id, reason);
   await updateThread(thread, {

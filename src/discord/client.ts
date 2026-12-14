@@ -9,9 +9,9 @@ import {
   type AnyThreadChannel,
 } from "discord.js";
 import { config } from "../config.js";
-import { announcements, faqs, forums, links, postDetails, posts, removeGuildData, staffRoles } from "../db.js";
+import { announcements, forums, links, postDetails, posts, removeGuildData, staffRoles } from "../db.js";
 import { findSimilarIssues } from "../github.js";
-import { logWarning, mirrorMessageToIssue, syncTopicLabels } from "../sync.js";
+import { logWarning, mirrorMessageDelete, mirrorMessageEdit, mirrorMessageToIssue, syncTopicLabels } from "../sync.js";
 import { recordReply, scheduleVoteSync, startScheduledChecks, trackPost } from "../tracking.js";
 import { registerCommands } from "./commands.js";
 import { handleInteraction } from "./interactions.js";
@@ -62,7 +62,16 @@ export function createDiscordClient() {
     postDetails.remove(thread.id);
   });
   client.on(Events.ChannelDelete, (channel) => forums.remove(channel.id));
-  client.on(Events.MessageDelete, (message) => announcements.remove(message.id));
+  client.on(Events.MessageDelete, (message) => {
+    announcements.remove(message.id);
+    mirrorMessageDelete(message.id).catch(logWarning("mirror deleted Discord message to GitHub"));
+  });
+  client.on(Events.MessageBulkDelete, (messages) => {
+    for (const id of messages.keys()) mirrorMessageDelete(id).catch(logWarning("mirror deleted Discord message to GitHub"));
+  });
+  client.on(Events.MessageUpdate, (oldMessage, newMessage) => {
+    mirrorMessageEdit(oldMessage, newMessage).catch(logWarning("mirror edited Discord message to GitHub"));
+  });
   client.on(Events.GuildRoleDelete, (role) => staffRoles.remove(role.id));
 
   client.on(Events.MessageCreate, (message) => {
@@ -121,9 +130,8 @@ async function onPostCreated(thread: AnyThreadChannel) {
     try {
       const starter = await thread.fetchStarterMessage().catch(() => null);
       const questions = isThinPost(starter) ? detailQuestions(thread.parentId!) : [];
-      const faqButton = context.kind === "support" && faqs.list(thread.guildId).length > 0;
       await thread.send(
-        welcomeMessage(context.kind, thread, repo ? { repo, similar: await similar } : undefined, questions, faqButton),
+        welcomeMessage(context.kind, thread, repo ? { repo, similar: await similar } : undefined, questions),
       );
       return;
     } catch (error) {

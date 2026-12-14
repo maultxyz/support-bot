@@ -1,10 +1,11 @@
-import type { AnyThreadChannel, Message, User } from "discord.js";
+import type { AnyThreadChannel, Message, PartialMessage, User } from "discord.js";
 import { config, type IssueKind } from "./config.js";
-import { links, postDetails, posts, type IssueLink, type PostDetail } from "./db.js";
+import { links, mirroredMessages, postDetails, posts, type IssueLink, type PostDetail } from "./db.js";
 import {
   appliedTopicNames,
   issueStatus,
   KIND_LABEL,
+  topicTagNamed,
   truncate,
   updateThread,
   type PostStatus,
@@ -18,7 +19,7 @@ export class SyncError extends Error {}
 // so the webhook handler doesn't announce them in Discord a second time.
 const expectedEvents = new Set<string>();
 
-export function expectGithubEvent(key: string) {
+function expectGithubEvent(key: string) {
   expectedEvents.add(key);
   setTimeout(() => expectedEvents.delete(key), 60_000).unref();
 }
@@ -31,7 +32,7 @@ export function consumeExpectedEvent(key: string) {
 const inFlight = new Set<string>();
 
 async function withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
-  if (inFlight.has(threadId)) throw new SyncError("This thread is already being synced, try again in a moment.");
+  if (inFlight.has(threadId)) throw new SyncError("This post is already being synced, try again in a moment.");
   inFlight.add(threadId);
   try {
     return await fn();
@@ -40,17 +41,35 @@ async function withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promis
   }
 }
 
-function assertUnlinked(threadId: string) {
+export function assertUnlinked(threadId: string) {
   const existing = links.byThread(threadId);
   if (existing) {
-    throw new SyncError(
-      `This thread is already linked to [${existing.repo}#${existing.issueNumber}](${existing.issueUrl}).`,
-    );
+    throw new SyncError(`Already tracked as [${existing.repo}#${existing.issueNumber}](${existing.issueUrl}).`);
   }
 }
 
 function attachmentLines(message: Message) {
   return message.attachments.map((a) => `- [${a.name}](${a.url})`);
+}
+
+/** A post's first message as it appears in its issue: the text, then links to its attachments. */
+function starterText(starter: Message | null) {
+  const lines = [starter?.cleanContent.trim() || "_No description provided._"];
+  if (starter?.attachments.size) lines.push("", "**Attachments**", ...attachmentLines(starter));
+  return truncate(lines.join("\n"), 50_000);
+}
+
+/** A reply in a linked post as a GitHub comment, or null if there's nothing in it to mirror. */
+function replyComment(message: Message, edited = false) {
+  const content = message.cleanContent.trim();
+  const attachments = attachmentLines(message);
+  if (!content && attachments.length === 0) return null;
+
+  const author = message.member?.displayName ?? message.author.username;
+  const body = [`**${author}** [replied on Discord](${message.url})${edited ? " (edited)" : ""}:`, ""];
+  if (content) body.push(content.split("\n").map((line) => `> ${line}`).join("\n"));
+  if (attachments.length) body.push("", ...attachments);
+  return truncate(body.join("\n"), 60_000);
 }
 
 export async function createIssueForThread(
@@ -64,14 +83,12 @@ export async function createIssueForThread(
     assertUnlinked(thread.id);
 
     const starter = await thread.fetchStarterMessage().catch(() => null);
-    const body = [starter?.cleanContent.trim() || "_No description provided._"];
+    // Kept in its own section so editing the post on Discord can update it later.
+    const body = [github.postSection(starterText(starter))];
 
     const details = postDetails.get(thread.id);
     if (details.length) body.push("", "### Details", "", detailsMarkdown(details));
 
-    if (starter?.attachments.size) {
-      body.push("", "**Attachments**", ...attachmentLines(starter));
-    }
     body.push(
       "",
       "---",
@@ -147,7 +164,11 @@ export async function linkExistingIssue(
       const votes = posts.get(thread.id)?.votes ?? 0;
       if (votes > 0) await github.setIssueVotes(repo, issueNumber, votes).catch(logWarning("sync votes"));
     }
-    await updateThread(thread, { status: issueStatus(issue) }).catch(
+    // Labels the issue already has become the post's topic tags, where the forum has a tag by that name.
+    const labelTags = issue.labels
+      .map((label) => topicTagNamed(thread, (typeof label === "string" ? label : label.name) ?? "")?.name)
+      .filter((name) => name !== undefined);
+    await updateThread(thread, { status: issueStatus(issue), addTags: labelTags }).catch(
       logWarning("update post status"),
     );
     return link;
@@ -156,7 +177,7 @@ export async function linkExistingIssue(
 
 export async function unlinkThread(thread: AnyThreadChannel): Promise<IssueLink> {
   const link = links.byThread(thread.id);
-  if (!link) throw new SyncError("This thread isn't linked to a GitHub issue.");
+  if (!link) throw new SyncError("This post isn't linked to a GitHub issue.");
   links.removeByThread(thread.id);
   await updateThread(thread, { status: null }).catch(
     logWarning("clear post status"),
@@ -164,7 +185,7 @@ export async function unlinkThread(thread: AnyThreadChannel): Promise<IssueLink>
   return link;
 }
 
-export type CloseReason = "completed" | "not_planned";
+type CloseReason = "completed" | "not_planned";
 
 /**
  * Optionally closes the linked issue and works out the post's resulting status.
@@ -223,16 +244,49 @@ export async function mirrorMessageToIssue(message: Message) {
   const link = links.byThread(message.channelId);
   if (!link) return;
 
-  const content = message.cleanContent.trim();
-  const attachments = attachmentLines(message);
-  if (!content && attachments.length === 0) return;
+  const body = replyComment(message);
+  if (!body) return;
+  const commentId = await github.commentOnIssue(link.repo, link.issueNumber, body);
+  mirroredMessages.add(message.id, message.channelId, link.guildId, commentId);
+}
 
-  const author = message.member?.displayName ?? message.author.username;
-  const body = [`**${author}** [replied on Discord](${message.url}):`, ""];
-  if (content) body.push(content.split("\n").map((line) => `> ${line}`).join("\n"));
-  if (attachments.length) body.push("", ...attachments);
+/**
+ * Carries an edit to a message in a linked post over to GitHub: an edited reply rewrites its comment, and an
+ * edited first message rewrites the post's section of the issue body (in issues the bot created).
+ */
+export async function mirrorMessageEdit(oldMessage: Message | PartialMessage, newMessage: Message | PartialMessage) {
+  if (!config.MIRROR_DISCORD_MESSAGES) return;
+  // Discord also sends updates when it adds link previews; only a real edit changes the edited time.
+  if (!newMessage.editedTimestamp) return;
+  if (!oldMessage.partial && oldMessage.editedTimestamp === newMessage.editedTimestamp) return;
 
-  await github.commentOnIssue(link.repo, link.issueNumber, truncate(body.join("\n"), 60_000));
+  const link = links.byThread(newMessage.channelId);
+  if (!link) return;
+  // In forum posts the starter message shares the thread's ID.
+  const isStarter = newMessage.id === newMessage.channelId;
+  const mirrored = mirroredMessages.get(newMessage.id);
+  if (!isStarter && !mirrored) return;
+
+  const message = newMessage.partial ? await newMessage.fetch() : newMessage;
+  if (isStarter) {
+    await github.setIssuePost(link.repo, link.issueNumber, starterText(message));
+    return;
+  }
+  const body = replyComment(message, true);
+  // The comment was deleted on GitHub; stop following the message.
+  if (body && mirrored && !(await github.updateComment(link.repo, mirrored.commentId, body))) {
+    mirroredMessages.remove(message.id);
+  }
+}
+
+/** Deletes the GitHub comment that mirrors a reply deleted on Discord. */
+export async function mirrorMessageDelete(messageId: string) {
+  const mirrored = mirroredMessages.get(messageId);
+  if (!mirrored) return;
+  mirroredMessages.remove(messageId);
+
+  const link = links.byThread(mirrored.threadId);
+  if (link && config.MIRROR_DISCORD_MESSAGES) await github.deleteComment(link.repo, mirrored.commentId);
 }
 
 /** The answers as Markdown for a GitHub issue body or comment. */

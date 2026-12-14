@@ -25,6 +25,8 @@ function split(repo: string) {
  */
 export const SYNC_MARKER = "<!-- discord-sync -->";
 
+const POST_START = "<!-- discord-post -->";
+const POST_END = "<!-- /discord-post -->";
 const VOTES_START = "<!-- discord-votes -->";
 const VOTES_END = "<!-- /discord-votes -->";
 
@@ -59,12 +61,63 @@ export async function getIssue(repo: string, issueNumber: number) {
   }
 }
 
+/** Returns the new comment's ID. */
 export async function commentOnIssue(repo: string, issueNumber: number, body: string) {
-  await octokit.rest.issues.createComment({
+  const { data } = await octokit.rest.issues.createComment({
     ...split(repo),
     issue_number: issueNumber,
     body: `${body}\n\n${SYNC_MARKER}`,
   });
+  return data.id;
+}
+
+/** Rewrites one of the bot's comments. Returns false if the comment no longer exists. */
+export async function updateComment(repo: string, commentId: number, body: string) {
+  try {
+    await octokit.rest.issues.updateComment({ ...split(repo), comment_id: commentId, body: `${body}\n\n${SYNC_MARKER}` });
+    return true;
+  } catch (error) {
+    if (isNotFound(error)) return false;
+    throw error;
+  }
+}
+
+/** Deletes one of the bot's comments, if it still exists. */
+export async function deleteComment(repo: string, commentId: number) {
+  try {
+    await octokit.rest.issues.deleteComment({ ...split(repo), comment_id: commentId });
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
+}
+
+/**
+ * The Discord post's own text inside an issue body, wrapped in hidden markers so it can be replaced when the
+ * post is edited without touching anything maintainers added around it.
+ */
+export function postSection(text: string) {
+  // Blank lines keep the markers from running into the post's own markdown.
+  return `${POST_START}\n\n${text}\n\n${POST_END}`;
+}
+
+/** Replaces the post's text in an issue body. Returns null if the body has no post section to replace. */
+export function withPost(body: string, text: string) {
+  const start = body.indexOf(POST_START);
+  const end = body.indexOf(POST_END, start);
+  if (start === -1 || end === -1) return null;
+  return body.slice(0, start) + postSection(text) + body.slice(end + POST_END.length);
+}
+
+/**
+ * Writes the edited Discord post into the issue body. Only issues the bot created have a post section;
+ * returns false for the rest (issues linked by hand, or created by older versions).
+ */
+export async function setIssuePost(repo: string, issueNumber: number, text: string) {
+  const issue = await getIssue(repo, issueNumber);
+  const next = issue && withPost(issue.body ?? "", text);
+  if (!issue || next === null) return false;
+  if (next !== issue.body) await octokit.rest.issues.update({ ...split(repo), issue_number: issueNumber, body: next });
+  return true;
 }
 
 /** Adds labels without touching existing ones. GitHub creates any label that doesn't exist yet. */
@@ -89,7 +142,7 @@ export function votesSection(votes: number) {
 }
 
 /** Replaces (or appends, or removes) the vote section in an issue body. */
-export function withVotes(body: string, votes: number) {
+function withVotes(body: string, votes: number) {
   const pattern = new RegExp(`\\n*${VOTES_START}[\\s\\S]*?${VOTES_END}`);
   const section = votesSection(votes);
   if (pattern.test(body)) return body.replace(pattern, section ? `\n\n${section}` : "");

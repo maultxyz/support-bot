@@ -78,6 +78,22 @@ db.exec(`
     uses              INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS faq_entries_guild ON faq_entries (guild_id);
+  CREATE TABLE IF NOT EXISTS user_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    note       TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS user_notes_user ON user_notes (guild_id, user_id);
+  CREATE TABLE IF NOT EXISTS mirrored_messages (
+    message_id TEXT PRIMARY KEY,
+    thread_id  TEXT NOT NULL,
+    guild_id   TEXT NOT NULL,
+    comment_id INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS mirrored_messages_thread ON mirrored_messages (thread_id);
 `);
 
 // Columns added after the first release.
@@ -89,6 +105,8 @@ addColumn("forums", "repo", "TEXT");
 // JSON array of questions; NULL means the defaults for the forum's kind.
 addColumn("forums", "detail_questions", "TEXT");
 addColumn("faq_entries", "position", "INTEGER");
+addColumn("posts", "warned_at", "INTEGER");
+addColumn("posts", "claimed_by", "TEXT");
 // JSON the /announce builder reopens the announcement from; NULL for ones posted as embeds before it existed.
 addColumn("announcements", "content", "TEXT");
 
@@ -116,7 +134,6 @@ const statements = {
     INSERT INTO issue_links (thread_id, guild_id, repo, issue_number, issue_url, kind, created_by, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
   removeByThread: db.prepare(`DELETE FROM issue_links WHERE thread_id = ?`),
-  removeByIssue: db.prepare(`DELETE FROM issue_links WHERE repo = ? AND issue_number = ?`),
 };
 
 export const links = {
@@ -140,15 +157,38 @@ export const links = {
     );
     return { ...link, repo: link.repo.toLowerCase(), createdAt };
   },
+  /** Also forgets which GitHub comments mirror the post's replies, so later edits leave the issue alone. */
   removeByThread(threadId: string) {
     statements.removeByThread.run(threadId);
+    mirrorStatements.removeByThread.run(threadId);
   },
   removeByIssue(repo: string, issueNumber: number) {
-    statements.removeByIssue.run(repo.toLowerCase(), issueNumber);
+    const link = links.byIssue(repo, issueNumber);
+    if (link) links.removeByThread(link.threadId);
   },
 };
 
-const removeGuildStatements = ["issue_links", "forums", "staff_roles", "posts", "guild_settings", "announcements", "post_details", "faq_entries"].map((table) =>
+const mirrorStatements = {
+  get: db.prepare(`SELECT thread_id AS threadId, comment_id AS commentId FROM mirrored_messages WHERE message_id = ?`),
+  insert: db.prepare(`INSERT OR REPLACE INTO mirrored_messages (message_id, thread_id, guild_id, comment_id) VALUES (?, ?, ?, ?)`),
+  remove: db.prepare(`DELETE FROM mirrored_messages WHERE message_id = ?`),
+  removeByThread: db.prepare(`DELETE FROM mirrored_messages WHERE thread_id = ?`),
+};
+
+/** Which GitHub comment mirrors each Discord reply in a linked post, so edits and deletions can follow it. */
+export const mirroredMessages = {
+  get(messageId: string) {
+    return mirrorStatements.get.get(messageId) as { threadId: string; commentId: number } | undefined;
+  },
+  add(messageId: string, threadId: string, guildId: string, commentId: number) {
+    mirrorStatements.insert.run(messageId, threadId, guildId, commentId);
+  },
+  remove(messageId: string) {
+    mirrorStatements.remove.run(messageId);
+  },
+};
+
+const removeGuildStatements = ["issue_links", "forums", "staff_roles", "posts", "guild_settings", "announcements", "post_details", "faq_entries", "user_notes", "mirrored_messages"].map((table) =>
   db.prepare(`DELETE FROM ${table} WHERE guild_id = ?`),
 );
 
@@ -244,6 +284,10 @@ export interface Post {
   lastAuthorAt: number | null;
   /** When the unanswered-post alert was sent. */
   alertedAt: number | null;
+  /** When the author was last warned that the post is about to close as inactive. */
+  warnedAt: number | null;
+  /** The staff member handling the post: whoever replied to it first on Discord. */
+  claimedBy: string | null;
   closedAt: number | null;
   closeReason: string | null;
   /** Comma-separated IDs of the forum tags applied to the post. */
@@ -254,7 +298,7 @@ export interface Post {
 const POST_SELECT = `
   SELECT thread_id AS threadId, guild_id AS guildId, forum_id AS forumId, kind, author_id AS authorId,
          created_at AS createdAt, first_response_at AS firstResponseAt, last_staff_at AS lastStaffAt,
-         last_author_at AS lastAuthorAt, alerted_at AS alertedAt,
+         last_author_at AS lastAuthorAt, alerted_at AS alertedAt, warned_at AS warnedAt, claimed_by AS claimedBy,
          closed_at AS closedAt, close_reason AS closeReason, tag_ids AS tagIds, votes
   FROM posts`;
 
@@ -263,10 +307,14 @@ const postStatements = {
   insert: db.prepare(`
     INSERT OR IGNORE INTO posts (thread_id, guild_id, forum_id, kind, author_id, created_at, tag_ids)
     VALUES (?, ?, ?, ?, ?, ?, ?)`),
+  // The first staff member to reply on Discord claims the post; later replies don't change that.
   staffReply: db.prepare(`
-    UPDATE posts SET first_response_at = COALESCE(first_response_at, ?1), last_staff_at = ?1 WHERE thread_id = ?2`),
+    UPDATE posts SET first_response_at = COALESCE(first_response_at, ?1), last_staff_at = ?1,
+                     claimed_by = COALESCE(claimed_by, ?3)
+    WHERE thread_id = ?2`),
   authorReply: db.prepare(`UPDATE posts SET last_author_at = ? WHERE thread_id = ?`),
   alerted: db.prepare(`UPDATE posts SET alerted_at = ? WHERE thread_id = ?`),
+  warned: db.prepare(`UPDATE posts SET warned_at = ? WHERE thread_id = ?`),
   closed: db.prepare(`UPDATE posts SET closed_at = ?, close_reason = ? WHERE thread_id = ?`),
   reopened: db.prepare(`UPDATE posts SET closed_at = NULL, close_reason = NULL WHERE thread_id = ?`),
   tags: db.prepare(`UPDATE posts SET tag_ids = ? WHERE thread_id = ?`),
@@ -284,6 +332,7 @@ const postStatements = {
   active: db.prepare(`${POST_SELECT} WHERE guild_id = ? AND (created_at >= ? OR closed_at >= ? OR closed_at IS NULL)`),
   closedBy: db.prepare(`
     ${POST_SELECT} WHERE guild_id = ? AND author_id = ? AND closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 10`),
+  byAuthor: db.prepare(`${POST_SELECT} WHERE guild_id = ? AND author_id = ? ORDER BY created_at DESC`),
 };
 
 /** Posts in managed forums, tracked from when they're created. Feeds unanswered alerts and /stats. */
@@ -302,9 +351,12 @@ export const posts = {
       post.tagIds,
     );
   },
-  /** Records a reply from staff, on Discord or GitHub. */
-  markStaffReply(threadId: string, at = Date.now()) {
-    postStatements.staffReply.run(at, threadId);
+  /**
+   * Records a reply from staff, on Discord or GitHub. `staffId` is the Discord member who replied; the first
+   * one claims the post. Leave it out for replies made on GitHub.
+   */
+  markStaffReply(threadId: string, at = Date.now(), staffId: string | null = null) {
+    postStatements.staffReply.run(at, threadId, staffId);
   },
   /** Records activity from the post's author. */
   markAuthorReply(threadId: string, at = Date.now()) {
@@ -312,6 +364,9 @@ export const posts = {
   },
   markAlerted(threadId: string, at = Date.now()) {
     postStatements.alerted.run(at, threadId);
+  },
+  markWarned(threadId: string, at = Date.now()) {
+    postStatements.warned.run(at, threadId);
   },
   markClosed(threadId: string, reason: string, at = Date.now()) {
     postStatements.closed.run(at, reason, threadId);
@@ -343,6 +398,10 @@ export const posts = {
   /** A member's closed posts, most recently closed first (at most 10). */
   closedBy(guildId: string, authorId: string) {
     return postStatements.closedBy.all(guildId, authorId) as unknown as Post[];
+  },
+  /** Every post a member opened, newest first. */
+  byAuthor(guildId: string, authorId: string) {
+    return postStatements.byAuthor.all(guildId, authorId) as unknown as Post[];
   },
 };
 
@@ -598,5 +657,45 @@ export const faqs = {
   },
   markUsed(id: number) {
     faqStatements.used.run(id);
+  },
+};
+
+export interface UserNote {
+  id: number;
+  guildId: string;
+  /** The member the note is about. */
+  userId: string;
+  note: string;
+  /** The staff member who wrote it. */
+  createdBy: string;
+  createdAt: number;
+}
+
+const NOTE_SELECT = `
+  SELECT id, guild_id AS guildId, user_id AS userId, note, created_by AS createdBy, created_at AS createdAt
+  FROM user_notes`;
+
+const noteStatements = {
+  get: db.prepare(`${NOTE_SELECT} WHERE id = ? AND guild_id = ?`),
+  list: db.prepare(`${NOTE_SELECT} WHERE guild_id = ? AND user_id = ? ORDER BY created_at DESC, id DESC`),
+  insert: db.prepare(`INSERT INTO user_notes (guild_id, user_id, note, created_by, created_at) VALUES (?, ?, ?, ?, ?)`),
+  remove: db.prepare(`DELETE FROM user_notes WHERE id = ? AND guild_id = ?`),
+};
+
+/** Private notes staff keep about a member with /notes. Only staff can read them. */
+export const userNotes = {
+  get(guildId: string, id: number) {
+    return noteStatements.get.get(id, guildId) as UserNote | undefined;
+  },
+  /** A member's notes, newest first. */
+  list(guildId: string, userId: string) {
+    return noteStatements.list.all(guildId, userId) as unknown as UserNote[];
+  },
+  add(guildId: string, userId: string, note: string, createdBy: string) {
+    return Number(noteStatements.insert.run(guildId, userId, note, createdBy, Date.now()).lastInsertRowid);
+  },
+  /** Returns true if the note existed. */
+  remove(guildId: string, id: number) {
+    return noteStatements.remove.run(id, guildId).changes > 0;
   },
 };

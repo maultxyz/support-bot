@@ -12,7 +12,7 @@ import type { IssueKind } from "../config.js";
 import { forums, links, postDetails, type PostDetail } from "../db.js";
 import { commentOnIssue } from "../github.js";
 import { detailsMarkdown, logWarning, SyncError } from "../sync.js";
-import { asForumThread, Colors, ComponentIds, isStaff, WelcomeFields, withoutComponent } from "./util.js";
+import { asForumThread, canManagePost, Colors, ComponentIds, WelcomeFields, withoutComponent } from "./util.js";
 
 /** Asked when a forum has no questions of its own. Feature forums ask nothing unless set up to. */
 export const DEFAULT_DETAIL_QUESTIONS: Record<IssueKind, string[]> = {
@@ -42,7 +42,7 @@ export function isThinPost(starter: Message | null) {
 function requireDetailsContext(interaction: ButtonInteraction | ModalSubmitInteraction) {
   const context = asForumThread(interaction.channel);
   if (!context) throw new SyncError("Use this inside a post in the support or feature-request forum.");
-  if (!isStaff(interaction) && interaction.user.id !== context.thread.ownerId) {
+  if (!canManagePost(interaction, context.thread)) {
     throw new SyncError("Only the person who opened this post or staff can add its details.");
   }
   const questions = detailQuestions(context.thread.parentId!);

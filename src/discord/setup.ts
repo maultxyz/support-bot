@@ -15,7 +15,7 @@ import { config, type IssueKind } from "../config.js";
 import { forums, guildSettings, staffRoles } from "../db.js";
 import { defaultRepo, getRepository } from "../github.js";
 import { SyncError } from "../sync.js";
-import { formatDuration } from "../tracking.js";
+import { formatDuration, inactiveWarningLead } from "../tracking.js";
 import { DEFAULT_DETAIL_QUESTIONS, detailQuestions, MAX_DETAIL_QUESTIONS, MAX_QUESTION_LENGTH } from "./details.js";
 import { Colors, ComponentIds, KIND_LABEL } from "./util.js";
 
@@ -321,7 +321,8 @@ async function enableAutoClose(interaction: ChatInputCommandInteraction<"cached"
   await interaction.reply({
     content:
       `Support posts will close when staff replied last and the author hasn't answered for ` +
-      `**${formatDuration(minutes * 60_000)}**. The author can reopen theirs with \`/reactivate\`.\n` +
+      `**${formatDuration(minutes * 60_000)}**. The author is pinged with a warning ` +
+      `${formatDuration(inactiveWarningLead(minutes))} before, and can reopen their post with \`/reactivate\`.\n` +
       "-# Posts linked to a GitHub issue are left alone.",
     flags: MessageFlags.Ephemeral,
   });

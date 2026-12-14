@@ -30,8 +30,6 @@ const CompileSchema = z.object({
   ),
 });
 
-export type CompiledFaq = z.infer<typeof CompileSchema>["newEntries"][number];
-
 const COMPILE_SYSTEM = `You compile a FAQ from resolved support threads in a Discord server.
 
 Each thread is a question from a user ("Asker") and the replies that resolved it. Replies from the support team are

@@ -8,7 +8,6 @@ import {
   LabelBuilder,
   MessageFlags,
   ModalBuilder,
-  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
   type AnyThreadChannel,
@@ -18,7 +17,6 @@ import {
   type ForumChannel,
   type ModalSubmitInteraction,
   type NewsChannel,
-  type StringSelectMenuInteraction,
   type TextChannel,
 } from "discord.js";
 import { config } from "../config.js";
@@ -26,9 +24,8 @@ import { faqRelevance, faqs, forums, posts, type FaqEntry, type FaqMerge } from 
 import { compileFaq, faqEnabled, mergeFaq, type Transcript } from "../faq.js";
 import { keywords, stem } from "../github.js";
 import { SyncError } from "../sync.js";
-import { asForumThread, Colors, ComponentIds, isStaff, isStaffMember, truncate } from "./util.js";
+import { archivedThreads, asForumThread, Colors, ComponentIds, DAY, isStaff, isStaffMember, truncate } from "./util.js";
 
-const DAY = 24 * 60 * 60_000;
 /** Most recent posts sent to Claude per run. */
 const MAX_POSTS = 150;
 /** Characters kept from each message and each thread, so one long thread can't crowd out the rest. */
@@ -249,77 +246,9 @@ export async function sendFaqEntry(interaction: ChatInputCommandInteraction<"cac
     allowedMentions: { users: mention ? [mention] : [] },
   });
 
-  recordSent(entry, post?.thread);
-}
-
-/** Counts a sent entry toward its "asked" total, and as a staff answer for alerts, auto-close and /stats. */
-function recordSent(entry: FaqEntry, thread?: AnyThreadChannel) {
+  // Counts toward the entry's "asked" total, and as a staff answer for alerts, auto-close and /stats.
   faqs.markUsed(entry.id);
-  if (thread && posts.get(thread.id)) posts.markStaffReply(thread.id);
-}
-
-/** The "FAQ answer" button on a new support post: shows staff a menu of entries, best matches for the post first. */
-export async function handleFaqAnswerButton(interaction: ButtonInteraction<"cached">) {
-  if (!isStaff(interaction)) {
-    throw new SyncError("Only staff can answer with a FAQ entry. Someone from the team will be with you soon.");
-  }
-  const post = asForumThread(interaction.channel);
-  if (!post) throw new SyncError("Use this inside a support post.");
-  const entries = faqs.list(interaction.guildId);
-  if (entries.length === 0) throw new SyncError("The FAQ is empty. Add entries with `/faq`.");
-
-  const starter = await post.thread.fetchStarterMessage().catch(() => null);
-  const matches = rank(entries, `${post.thread.name} ${starter?.content ?? ""}`);
-  const matchIds = new Set(matches.map((entry) => entry.id));
-  // Best matches first, then the rest of the most asked, so staff can still pick something else.
-  const options = [...matches, ...entries.filter((entry) => !matchIds.has(entry.id))].slice(0, MAX_CHOICES);
-
-  const more = entries.length > options.length
-    ? `\nNot listed? Run \`/faq\` here and type in \`entry\` to search all ${entries.length} entries.`
-    : "";
-  await interaction.reply({
-    content:
-      (matches.length ? `🔎 **${matches.length}** ${matches.length === 1 ? "entry matches" : "entries match"} this post, shown first.` : "No entries match this post's wording, so these are the most asked.") +
-      `\nPick one to post it here and ping whoever opened the post.${more}`,
-    components: [
-      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
-        new StringSelectMenuBuilder()
-          .setCustomId(ComponentIds.faqAnswerPick)
-          .setPlaceholder("📚 Pick a FAQ answer…")
-          .addOptions(
-            options.map((entry) => ({
-              label: truncate(entry.question, 100),
-              description: truncate(
-                `${matchIds.has(entry.id) ? "Matches this post · " : ""}${entry.category} · asked ${faqRelevance(entry)}×`,
-                100,
-              ),
-              value: String(entry.id),
-            })),
-          ),
-      ),
-    ],
-    flags: MessageFlags.Ephemeral,
-  });
-}
-
-/** An entry picked from the "FAQ answer" menu: posts it in the support post. */
-export async function handleFaqAnswerPick(interaction: StringSelectMenuInteraction<"cached">) {
-  if (!isStaff(interaction)) throw new SyncError("Only staff can answer with a FAQ entry.");
-  const post = asForumThread(interaction.channel);
-  if (!post) throw new SyncError("Use this inside a support post.");
-  const entry = faqs.get(interaction.guildId, Number(interaction.values[0]));
-  if (!entry) throw new SyncError("That entry was deleted. Press **FAQ answer** again for the current list.");
-
-  const { thread } = post;
-  const asker = thread.ownerId && thread.ownerId !== interaction.user.id ? thread.ownerId : null;
-  await thread.send({
-    content: `${asker ? `<@${asker}>, ` : ""}**${interaction.member.displayName}** shared an answer from the FAQ:`,
-    embeds: [entryEmbed(entry)],
-    allowedMentions: { users: asker ? [asker] : [] },
-  });
-  recordSent(entry, thread);
-
-  await interaction.update({ content: `✅ Posted **${entry.question}**.`, components: [] });
+  if (post && posts.get(post.thread.id)) posts.markStaffReply(post.thread.id, Date.now(), interaction.user.id);
 }
 
 /** Suggests entries for the `entry` option: matches for what's typed, or for the current post if nothing is. */
@@ -424,15 +353,8 @@ async function threadsSince(forum: ForumChannel, since: number, resolvedOnly: bo
     if (thread.parentId === forum.id && (thread.createdTimestamp ?? 0) >= since) found.push(thread);
   }
 
-  // Archived posts come newest-archived first, 100 per page.
-  let before: Date | undefined;
-  while (true) {
-    const page = await forum.threads.fetchArchived({ before, limit: 100 });
-    const list = [...page.threads.values()];
-    found.push(...list.filter((thread) => (thread.archiveTimestamp ?? 0) >= since));
-    const oldest = list.at(-1)?.archiveTimestamp;
-    if (!page.hasMore || !oldest || oldest < since) break;
-    before = new Date(oldest);
+  for await (const thread of archivedThreads(forum, since)) {
+    if ((thread.archiveTimestamp ?? 0) >= since) found.push(thread);
   }
 
   return resolvedTag && resolvedOnly ? found.filter((thread) => thread.appliedTags.includes(resolvedTag.id)) : found;

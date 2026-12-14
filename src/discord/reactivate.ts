@@ -3,27 +3,29 @@ import {
   MessageFlags,
   type AnyThreadChannel,
   type AutocompleteInteraction,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type User,
 } from "discord.js";
 import { posts } from "../db.js";
 import { SyncError } from "../sync.js";
 import { reactivatePost } from "../tracking.js";
-import { asForumThread, Colors, ComponentIds, hasComponent, isStaff, truncate, withoutComponent } from "./util.js";
+import { asForumThread, canManagePost, Colors, ComponentIds, truncate, withoutComponent } from "./util.js";
 
-/** How far back to look for the closing message when removing its button. */
-const NOTICE_SEARCH_DEPTH = 25;
+const NOT_ALLOWED = "Only the person who opened a post or staff can reactivate it.";
 
 /** Titles of closed posts, so suggestions don't refetch each post on every keystroke. */
 const postNames = new Map<string, string>();
 
 /** Whether a post is closed. Posts closed before the bot tracked them have no record, but are locked. */
-export function isClosedPost(thread: AnyThreadChannel) {
+function isClosedPost(thread: AnyThreadChannel) {
   return Boolean(posts.get(thread.id)?.closedAt) || Boolean(thread.locked);
 }
 
-/** Tells the post it was reopened. */
-export async function announceReactivated(thread: AnyThreadChannel, actor: User) {
+/** Reopens a closed post (which also drops its Reactivate button) and says so in it. */
+async function reopen(thread: AnyThreadChannel, actor: User) {
+  await reactivatePost(thread, actor);
+  postNames.delete(thread.id);
   await thread.send({
     embeds: [
       new EmbedBuilder()
@@ -80,23 +82,33 @@ export async function handleReactivateCommand(interaction: ChatInputCommandInter
   }
 
   const { thread } = context;
-  if (!isStaff(interaction) && interaction.user.id !== thread.ownerId) {
-    throw new SyncError("Only the person who opened a post or staff can reactivate it.");
-  }
+  if (!canManagePost(interaction, thread)) throw new SyncError(NOT_ALLOWED);
   if (!isClosedPost(thread)) throw new SyncError(`${thread} isn't closed.`);
 
-  await reactivatePost(thread, interaction.user);
-  postNames.delete(thread.id);
-  await removeReactivateButton(thread);
-  await announceReactivated(thread, interaction.user);
+  await reopen(thread, interaction.user);
   await interaction.editReply(`🔄 Reactivated ${thread}.`);
 }
 
-/** Drops the Reactivate button from the post's closing message, now that the post is open again. */
-async function removeReactivateButton(thread: AnyThreadChannel) {
-  const messages = await thread.messages.fetch({ limit: NOTICE_SEARCH_DEPTH }).catch(() => null);
-  const notice = messages?.find(
-    (message) => message.author.id === thread.client.user.id && hasComponent(message, ComponentIds.reactivate),
-  );
-  await notice?.edit({ components: withoutComponent(notice, ComponentIds.reactivate) }).catch(() => {});
+/**
+ * The "Reactivate" button on a closed post. Closed posts are locked, and Discord only lets members with
+ * Manage Threads press buttons in a locked post, so in practice this is for staff; authors use `/reactivate`.
+ */
+export async function handleReactivateButton(interaction: ButtonInteraction) {
+  const context = asForumThread(interaction.channel);
+  if (!context) throw new SyncError("Use this inside a post in the support or feature-request forum.");
+  const { thread } = context;
+  if (!canManagePost(interaction, thread)) throw new SyncError(NOT_ALLOWED);
+
+  const components = withoutComponent(interaction.message, ComponentIds.reactivate);
+  await interaction.deferUpdate();
+
+  // Already reopened, e.g. by staff.
+  if (!isClosedPost(thread)) {
+    await interaction.followUp({ content: "This post isn't closed anymore.", flags: MessageFlags.Ephemeral });
+    // Messages in a closed post can't be edited, so the button only goes away if the post is open.
+    if (!thread.archived) await interaction.editReply({ components }).catch(() => {});
+    return;
+  }
+
+  await reopen(thread, interaction.user);
 }

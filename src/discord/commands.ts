@@ -1,5 +1,7 @@
 import {
+  ApplicationCommandType,
   ChannelType,
+  ContextMenuCommandBuilder,
   InteractionContextType,
   PermissionFlagsBits,
   SlashCommandBuilder,
@@ -209,11 +211,6 @@ export const commands = [
     .addSubcommand((sub) => sub.setName("show").setDescription("Show the current bot configuration")),
 
   new SlashCommandBuilder()
-    .setName("lock-closed")
-    .setDescription("Lock every closed support post, so only its author or staff can reopen it (staff only)")
-    .setContexts(InteractionContextType.Guild),
-
-  new SlashCommandBuilder()
     .setName("stats")
     .setDescription("Show support activity and response times for this server")
     .setContexts(InteractionContextType.Guild)
@@ -268,10 +265,26 @@ export const commands = [
     .addUserOption((opt) =>
       opt.setName("user").setDescription("Who to ping when sending an entry (default: whoever opened this post)"),
     ),
+
+  new SlashCommandBuilder()
+    .setName("notes")
+    .setDescription("Read a member's private staff notes and post history, or add a note (staff only)")
+    .setContexts(InteractionContextType.Guild)
+    // Visible to everyone so roles added with /setup staff can use it; access is checked at runtime.
+    .addUserOption((opt) => opt.setName("user").setDescription("The member the notes are about").setRequired(true))
+    .addStringOption((opt) =>
+      opt.setName("add").setDescription("Add this note (leave empty to just read the notes)").setMaxLength(1000),
+    ),
+
+  // Right-click a member → Apps → View notes. Same as `/notes user`, and staff only.
+  new ContextMenuCommandBuilder()
+    .setName("View notes")
+    .setType(ApplicationCommandType.User)
+    .setContexts(InteractionContextType.Guild),
 ].map((command) => command.toJSON());
 
 /** Registers commands globally so they work in every server the bot is invited to. */
 export async function registerCommands(client: Client<true>) {
   await client.application.commands.set(commands);
-  console.log(`Registered ${commands.length} global slash commands`);
+  console.log(`Registered ${commands.length} global commands`);
 }

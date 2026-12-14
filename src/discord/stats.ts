@@ -1,9 +1,7 @@
 import { ChannelType, EmbedBuilder, MessageFlags, type ChatInputCommandInteraction } from "discord.js";
 import { posts, type Post } from "../db.js";
 import { formatDuration, INACTIVE_REASON } from "../tracking.js";
-import { Colors, isTopicTag, RESOLVE_REASONS, type ResolveReason } from "./util.js";
-
-const DAY = 24 * 60 * 60_000;
+import { Colors, DAY, isTopicTag, RESOLVE_REASONS, type ResolveReason } from "./util.js";
 
 function percentile(sorted: number[], p: number) {
   if (sorted.length === 0) return null;
@@ -67,6 +65,21 @@ export async function handleStatsCommand(interaction: ChatInputCommandInteractio
         value: durationSummary(closed.map((post) => post.closedAt - post.createdAt)),
       },
     );
+
+  // Whoever replied to a post first is handling it.
+  const handlers = new Map<string, { total: number; open: number }>();
+  for (const post of created) {
+    if (!post.claimedBy) continue;
+    const counts = handlers.get(post.claimedBy) ?? { total: 0, open: 0 };
+    counts.total++;
+    if (post.closedAt === null) counts.open++;
+    handlers.set(post.claimedBy, counts);
+  }
+  const handled = [...handlers]
+    .sort((a, b) => b[1].total - a[1].total)
+    .slice(0, 10)
+    .map(([id, { total, open }]) => `<@${id}>: **${total}**${open ? ` (${open} still open)` : ""}`);
+  if (handled.length) embed.addFields({ name: "Handled by (first to reply)", value: handled.join("\n") });
 
   const topics = topTopics(interaction, created);
   if (topics.length) embed.addFields({ name: "Top topics", value: topics.join("\n"), inline: true });

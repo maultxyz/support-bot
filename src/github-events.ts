@@ -1,7 +1,17 @@
 import { EmbedBuilder, type AnyThreadChannel, type Client } from "discord.js";
 import { config } from "./config.js";
 import { links, posts, type IssueLink } from "./db.js";
-import { CLOSE_TAG_NAMES, Colors, ensureOpen, issueStatus, truncate, updateThread } from "./discord/util.js";
+import {
+  CLOSE_TAG_NAMES,
+  closingNotice,
+  Colors,
+  ensureOpen,
+  issueStatus,
+  removeReactivateButton,
+  topicTagNamed,
+  truncate,
+  updateThread,
+} from "./discord/util.js";
 import { getIssueCloser, repoKey, resolveShippedIssues, SYNC_MARKER, type IssueCloser } from "./github.js";
 import { consumeExpectedEvent, logWarning } from "./sync.js";
 
@@ -23,6 +33,7 @@ interface WebhookPayload {
   };
   comment?: { body: string; html_url: string; user: GithubUser };
   assignee?: GithubUser | null;
+  label?: { name: string };
   release?: {
     tag_name: string;
     name: string | null;
@@ -61,6 +72,7 @@ export async function handleGithubEvent(client: Client, event: string, payload: 
     event === "issues" && payload.action === "closed" ? onIssueClosed
     : event === "issues" && payload.action === "reopened" ? onIssueReopened
     : event === "issues" && payload.action === "assigned" ? onIssueAssigned
+    : event === "issues" && (payload.action === "labeled" || payload.action === "unlabeled") ? onIssueLabelChanged
     : event === "issue_comment" && payload.action === "created" ? onIssueComment
     : null;
   if (!handler) return;
@@ -90,6 +102,16 @@ function closerLine(closer: IssueCloser) {
     : `Fixed by commit [\`${closer.sha}\`](${closer.url}).`;
 }
 
+/** An embed about something that happened on GitHub, credited to whoever did it. */
+function githubEmbed(user: GithubUser, color: number, title: string, url: string, description?: string) {
+  const embed = new EmbedBuilder()
+    .setColor(color)
+    .setAuthor({ name: user.login, iconURL: user.avatar_url, url: user.html_url })
+    .setTitle(title)
+    .setURL(url);
+  return description ? embed.setDescription(description) : embed;
+}
+
 type Handler = (thread: AnyThreadChannel, link: IssueLink, payload: IssuePayload) => Promise<void>;
 
 const CLOSE_LABEL: Record<string, string> = {
@@ -113,25 +135,22 @@ const onIssueClosed: Handler = async (thread, link, { issue, sender }) => {
 
   const lines = [truncate(issue.title, 3000)];
   if (closer) lines.push("", closerLine(closer));
-  lines.push("", "This post is now closed.");
 
+  const embed = githubEmbed(
+    sender,
+    completed ? Colors.merged : Colors.muted,
+    `Issue #${issue.number} ${CLOSE_LABEL[issue.state_reason ?? ""] ?? "closed"}`,
+    issue.html_url,
+  );
   await ensureOpen(thread);
-  await thread.send({
-    ...(completed ? authorMention(thread) : { allowedMentions: { parse: [] } }),
-    embeds: [
-      new EmbedBuilder()
-        .setColor(completed ? Colors.merged : Colors.muted)
-        .setAuthor({ name: sender.login, iconURL: sender.avatar_url, url: sender.html_url })
-        .setTitle(`Issue #${issue.number} ${CLOSE_LABEL[issue.state_reason ?? ""] ?? "closed"}`)
-        .setURL(issue.html_url)
-        .setDescription(lines.join("\n")),
-    ],
-  });
+  // Closed and locked like any other closed post; only a completed issue pings the author.
+  await thread.send({ ...closingNotice(thread, embed, lines), ...(completed ? authorMention(thread) : {}) });
 
   posts.markClosed(thread.id, completed ? "added" : "rejected");
   await updateThread(thread, {
     status,
     archived: true,
+    locked: true,
     reason: `GitHub issue #${issue.number} closed`,
   });
 };
@@ -142,16 +161,13 @@ const onIssueReopened: Handler = async (thread, _link, { issue, sender }) => {
     status: "PENDING",
     removeTags: CLOSE_TAG_NAMES,
     archived: false,
+    locked: false,
     reason: `GitHub issue #${issue.number} reopened`,
   });
+  await removeReactivateButton(thread);
   await thread.send({
     embeds: [
-      new EmbedBuilder()
-        .setColor(Colors.success)
-        .setAuthor({ name: sender.login, iconURL: sender.avatar_url, url: sender.html_url })
-        .setTitle(`Issue #${issue.number} reopened`)
-        .setURL(issue.html_url)
-        .setDescription(truncate(issue.title, 4096)),
+      githubEmbed(sender, Colors.success, `Issue #${issue.number} reopened`, issue.html_url, truncate(issue.title, 4096)),
     ],
   });
 };
@@ -163,17 +179,32 @@ const onIssueAssigned: Handler = async (thread, _link, { issue, assignee, sender
   await ensureOpen(thread);
   await thread.send({
     embeds: [
-      new EmbedBuilder()
-        .setColor(Colors.brand)
-        .setAuthor({ name: assignee.login, iconURL: assignee.avatar_url, url: assignee.html_url })
-        .setTitle(`${assignee.login} is working on this`)
-        .setURL(issue.html_url)
-        .setDescription(
-          selfAssigned
-            ? `Assigned to issue #${issue.number}.`
-            : `Assigned to issue #${issue.number} by ${sender.login}.`,
-        ),
+      githubEmbed(
+        assignee,
+        Colors.brand,
+        `${assignee.login} is working on this`,
+        issue.html_url,
+        selfAssigned ? `Assigned to issue #${issue.number}.` : `Assigned to issue #${issue.number} by ${sender.login}.`,
+      ),
     ],
+  });
+};
+
+/**
+ * A label added to or removed from the issue does the same to the post's topic tag of that name, if the forum
+ * has one. Labels that came from the post's own tags are already in step and change nothing.
+ */
+const onIssueLabelChanged: Handler = async (thread, _link, { action, label }) => {
+  const tag = label && topicTagNamed(thread, label.name);
+  if (!tag) return;
+  const add = action === "labeled";
+  if (thread.appliedTags.includes(tag.id) === add) return;
+
+  await updateThread(thread, {
+    [add ? "addTags" : "removeTags"]: [tag.name],
+    // Leave a closed post closed.
+    archived: thread.archived ?? false,
+    reason: `Label ${add ? "added" : "removed"} on GitHub`,
   });
 };
 
@@ -190,12 +221,7 @@ const onIssueComment: Handler = async (thread, _link, { issue, comment }) => {
   await ensureOpen(thread);
   await thread.send({
     embeds: [
-      new EmbedBuilder()
-        .setColor(Colors.brand)
-        .setAuthor({ name: comment.user.login, iconURL: comment.user.avatar_url, url: comment.user.html_url })
-        .setTitle(`New comment on #${issue.number}`)
-        .setURL(comment.html_url)
-        .setDescription(truncate(body, 4096)),
+      githubEmbed(comment.user, Colors.brand, `New comment on #${issue.number}`, comment.html_url, truncate(body, 4096)),
     ],
   });
 };
@@ -204,7 +230,7 @@ const onIssueComment: Handler = async (thread, _link, { issue, comment }) => {
 const MAX_RELEASE_REFERENCES = 50;
 
 /** Issue and pull request numbers in this repo that release notes mention, as `#12` or a full URL. */
-export function referencedNumbers(repo: string, notes: string) {
+function referencedNumbers(repo: string, notes: string) {
   const numbers = new Set<number>();
   for (const match of notes.matchAll(/(?<![\w/&])#(\d+)\b/g)) numbers.add(Number(match[1]));
 

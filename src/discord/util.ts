@@ -9,6 +9,7 @@ import {
   type AnyThreadChannel,
   type BaseInteraction,
   type Channel,
+  type ForumChannel,
   type GuildForumTag,
   type GuildMember,
   type Message,
@@ -17,6 +18,8 @@ import {
 import { config, type IssueKind } from "../config.js";
 import { forums, links, staffRoles, type IssueLink } from "../db.js";
 import { defaultRepo, type SimilarIssue } from "../github.js";
+
+export const DAY = 24 * 60 * 60_000;
 
 export const Colors = {
   brand: 0x5865f2,
@@ -40,15 +43,16 @@ export const ComponentIds = {
   setupDetails: "support:setup-details:",
   /** Prefix; followed by the ID of the /announce interaction that opened the modal. */
   announce: "support:announce:",
-  /** Staff button on new support posts that answers the post with a FAQ entry, and the menu it opens. */
+  /** Retired "FAQ answer" button, still on the welcome messages of older posts. */
   faqAnswer: "support:faq-answer",
-  faqAnswerPick: "support:faq-answer-pick",
   /** Prefix for the /faq panel's buttons, menu and forms; followed by the action and its argument. */
   faq: "support:faq:",
   /** Prefix; followed by the FAQ entry's ID, or "new". */
   faqForm: "support:faq-form:",
   /** Prefix; followed by "apply:" or "cancel:" and the ID of the /faq merge interaction. */
   faqMerge: "support:faq-merge:",
+  /** Prefix for the /notes buttons, menu and form; followed by the action, the member's ID and maybe a note ID. */
+  notes: "support:notes:",
 } as const;
 
 /** Names of the welcome message's embed fields that get swapped out later. */
@@ -84,6 +88,11 @@ export function isStaff(interaction: BaseInteraction): boolean {
   const roles = interaction.member?.roles;
   if (!roles || !interaction.guildId) return false;
   return hasStaffRole(interaction.guildId, Array.isArray(roles) ? roles : [...roles.cache.keys()]);
+}
+
+/** Whether the member opened the post or is staff: the people who can change it. */
+export function canManagePost(interaction: BaseInteraction, thread: AnyThreadChannel) {
+  return isStaff(interaction) || interaction.user.id === thread.ownerId;
 }
 
 /** Like `isStaff`, for the author of a message in a post. */
@@ -159,9 +168,8 @@ export const RESOLVE_REASONS: Record<
   },
 };
 
-/** Staff-only picker shown when staff press "Mark resolved". */
 /** Lines on a closing message saying who can reopen the post (closed posts are locked) and where to ask instead. */
-export function reopenNoticeLines(thread: AnyThreadChannel) {
+function reopenNoticeLines(thread: AnyThreadChannel) {
   return [
     "🔒 This post is locked. If you opened it and still need help, run `/reactivate` in any other channel and pick this post.",
     "Staff can reopen it with the **Reactivate** button below.",
@@ -170,7 +178,7 @@ export function reopenNoticeLines(thread: AnyThreadChannel) {
 }
 
 /** Whether a message carries the button with this custom ID. */
-export function hasComponent(message: Message, customId: string) {
+function hasComponent(message: Message, customId: string) {
   return message.components.some((row) => {
     const json = row.toJSON();
     return json.type === ComponentType.ActionRow && json.components.some((c) => "custom_id" in c && c.custom_id === customId);
@@ -178,7 +186,7 @@ export function hasComponent(message: Message, customId: string) {
 }
 
 /** Shown on the message that closes a post. The post is locked, so Discord only lets staff press it; authors use `/reactivate`. */
-export function reactivateButton() {
+function reactivateButton() {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(ComponentIds.reactivate)
@@ -188,6 +196,32 @@ export function reactivateButton() {
   );
 }
 
+/**
+ * The message that closes a post, however it was closed: `embed` carries the title and color, `lines` say why,
+ * and they're followed by who can reopen the post and the Reactivate button.
+ */
+export function closingNotice(thread: AnyThreadChannel, embed: EmbedBuilder, lines: string[] = []) {
+  const description = [...lines, ...(lines.length ? [""] : []), ...reopenNoticeLines(thread)];
+  return {
+    embeds: [embed.setDescription(description.join("\n"))],
+    components: [reactivateButton()],
+    allowedMentions: { parse: [] },
+  };
+}
+
+/** How far back to look for a post's closing message. Closed posts are locked, so only staff can have written after it. */
+const NOTICE_SEARCH_DEPTH = 25;
+
+/** Drops the Reactivate button from a post's closing message once the post is open again. */
+export async function removeReactivateButton(thread: AnyThreadChannel) {
+  const messages = await thread.messages.fetch({ limit: NOTICE_SEARCH_DEPTH }).catch(() => null);
+  const notice = messages?.find(
+    (message) => message.author.id === thread.client.user.id && hasComponent(message, ComponentIds.reactivate),
+  );
+  await notice?.edit({ components: withoutComponent(notice, ComponentIds.reactivate) }).catch(() => {});
+}
+
+/** Staff-only picker shown when staff press "Mark resolved". */
 export function resolveReasonPicker() {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     Object.entries(RESOLVE_REASONS).map(([reason, info]) =>
@@ -281,6 +315,23 @@ function supportOpenTagId(thread: AnyThreadChannel) {
   return tagIds(thread, [config.OPEN_TAG_NAME])[0];
 }
 
+/**
+ * A forum's archived posts, newest-archived first. Stops after the page that reaches back past `since`,
+ * so check each post's own timestamp too.
+ */
+export async function* archivedThreads(forum: ForumChannel, since = 0) {
+  let before: Date | undefined;
+  while (true) {
+    // 100 per page is Discord's limit.
+    const page = await forum.threads.fetchArchived({ before, limit: 100 });
+    const list = [...page.threads.values()];
+    yield* list;
+    const oldest = list.at(-1)?.archiveTimestamp;
+    if (!page.hasMore || !oldest || oldest < since) break;
+    before = new Date(oldest);
+  }
+}
+
 /** Unarchives a thread so the bot can post in it and edit its tags. */
 export async function ensureOpen(thread: AnyThreadChannel) {
   if (thread.archived) await thread.setArchived(false);
@@ -313,10 +364,15 @@ export function isTopicTag(tag: GuildForumTag) {
 }
 
 /** Forum tags members can pick to say what a post is about (e.g. 3D Model, Web, Server). */
-export function topicTags(thread: AnyThreadChannel): GuildForumTag[] {
+function topicTags(thread: AnyThreadChannel): GuildForumTag[] {
   const parent = thread.parent;
   if (!parent || !("availableTags" in parent)) return [];
   return parent.availableTags.filter(isTopicTag);
+}
+
+/** The forum's topic tag with this name (ignoring case), e.g. to match a GitHub label. */
+export function topicTagNamed(thread: AnyThreadChannel, name: string) {
+  return topicTags(thread).find((tag) => tag.name.toLowerCase() === name.toLowerCase());
 }
 
 /** Names of the topic tags applied to a post, used as GitHub labels. */
@@ -380,8 +436,6 @@ export function welcomeMessage(
   related?: { repo: string; similar: SimilarIssue[] },
   /** Questions for the "Add details" button; empty leaves the button out. */
   detailQuestions: string[] = [],
-  /** Adds the staff-only "FAQ answer" button, for servers that have FAQ entries. */
-  faqButton = false,
 ) {
   const topics = topicTags(thread);
   const topicIds = topics.map((tag) => tag.id);
@@ -428,15 +482,6 @@ export function welcomeMessage(
         .setLabel("Add details")
         .setEmoji("📋")
         .setStyle(ButtonStyle.Primary),
-    );
-  }
-  if (faqButton) {
-    buttons.addComponents(
-      new ButtonBuilder()
-        .setCustomId(ComponentIds.faqAnswer)
-        .setLabel("FAQ answer (staff)")
-        .setEmoji("📚")
-        .setStyle(ButtonStyle.Secondary),
     );
   }
   buttons.addComponents(

@@ -12,11 +12,13 @@ import { config, type IssueKind } from "./config.js";
 import { guildSettings, links, posts } from "./db.js";
 import {
   CLOSE_TAG_NAMES,
+  closingNotice,
   Colors,
+  DAY,
   ensureOpen,
   isStaffMember,
   KIND_LABEL,
-  reactivateButton,
+  removeReactivateButton,
   truncate,
   updateThread,
 } from "./discord/util.js";
@@ -53,14 +55,14 @@ export async function recordReply(message: Message) {
   if (message.author.id === post.authorId) {
     posts.markAuthorReply(post.threadId, message.createdTimestamp);
   } else if (message.member && isStaffMember(message.member, message.channel)) {
-    posts.markStaffReply(post.threadId, message.createdTimestamp);
+    posts.markStaffReply(post.threadId, message.createdTimestamp, message.author.id);
   } else {
     return;
   }
   if (post.closedAt) await reactivatePost(message.channel, message.author);
 }
 
-/** Reopens a post closed for inactivity and gives its author a fresh window to reply. */
+/** Reopens a closed post and gives its author a fresh window to reply before it can close as inactive. */
 export async function reactivatePost(thread: AnyThreadChannel, actor: User) {
   posts.markReopened(thread.id);
   posts.markAuthorReply(thread.id);
@@ -70,6 +72,7 @@ export async function reactivatePost(thread: AnyThreadChannel, actor: User) {
     locked: false,
     reason: `Reactivated by ${actor.username}`,
   });
+  await removeReactivateButton(thread);
 }
 
 // --- Votes -------------------------------------------------------------------
@@ -152,40 +155,84 @@ async function fetchTrackedThread(client: Client<true>, threadId: string) {
 
 // --- Inactive posts ------------------------------------------------------------
 
-/** Most posts closed per server per check, to stay well clear of rate limits. */
+/** Most posts warned or closed per server per check, to stay well clear of rate limits. */
 const MAX_CLOSES_PER_CHECK = 25;
+
+/** How long before closing an inactive post its author is warned: a day, or half the wait if that's shorter. */
+export function inactiveWarningLead(afterMins: number) {
+  return Math.min(DAY, (afterMins * 60_000) / 2);
+}
+
+/**
+ * What to do with a post that's waiting on its author: warn them once the close is `lead` away, then close it
+ * once the wait is over. A post is never closed before its author has had a warning for at least `lead`, and
+ * a newer staff reply starts the wait (and the warning) over.
+ */
+export function inactiveStep(
+  post: { lastStaffAt: number | null; warnedAt: number | null },
+  afterMs: number,
+  lead: number,
+  now: number,
+): "warn" | "close" | null {
+  if (post.lastStaffAt === null || post.lastStaffAt > now - (afterMs - lead)) return null;
+  if (post.warnedAt === null || post.warnedAt < post.lastStaffAt) return "warn";
+  return post.lastStaffAt <= now - afterMs && post.warnedAt <= now - lead ? "close" : null;
+}
 
 async function closeInactivePosts(client: Client<true>) {
   const now = Date.now();
   for (const settings of guildSettings.withAutoClose()) {
     if (!settings.autoCloseAfterMins || !client.guilds.cache.has(settings.guildId)) continue;
+    const afterMs = settings.autoCloseAfterMins * 60_000;
+    const lead = inactiveWarningLead(settings.autoCloseAfterMins);
 
-    const due = posts.awaitingAuthor(settings.guildId, now - settings.autoCloseAfterMins * 60_000);
-    for (const post of due.slice(0, MAX_CLOSES_PER_CHECK)) {
+    let handled = 0;
+    for (const post of posts.awaitingAuthor(settings.guildId, now - (afterMs - lead))) {
+      const step = inactiveStep(post, afterMs, lead, now);
+      if (!step) continue;
+      if (handled++ >= MAX_CLOSES_PER_CHECK) break;
+
       const thread = await fetchTrackedThread(client, post.threadId);
       if (!thread || thread.locked) continue;
 
-      await closeInactivePost(thread, settings.autoCloseAfterMins).catch(logWarning(`close inactive post ${thread.id}`));
+      if (step === "warn") {
+        const closesAt = Math.max(post.lastStaffAt! + afterMs, now + lead);
+        await warnInactivePost(thread, post.authorId, closesAt).catch(logWarning(`warn inactive post ${thread.id}`));
+      } else {
+        await closeInactivePost(thread, settings.autoCloseAfterMins).catch(logWarning(`close inactive post ${thread.id}`));
+      }
     }
   }
 }
 
-async function closeInactivePost(thread: AnyThreadChannel, afterMins: number) {
+/** Pings a post's author to say the post is about to close for inactivity. */
+async function warnInactivePost(thread: AnyThreadChannel, authorId: string, closesAt: number) {
   await ensureOpen(thread);
   await thread.send({
+    content: `<@${authorId}>`,
+    allowedMentions: { users: [authorId] },
     embeds: [
       new EmbedBuilder()
-        .setColor(Colors.muted)
-        .setTitle("💤 Closed for inactivity")
+        .setColor(Colors.warning)
+        .setTitle("⏳ Still need help?")
         .setDescription(
-          `There's been no reply here for ${formatDuration(afterMins * 60_000)} since the team last answered, ` +
-            "so this post has been closed and locked.\n\nStill need help? If you opened this post, run `/reactivate` in any other " +
-            "channel and pick it. Staff can press **Reactivate** below. " +
-            `Have a different question? Create a new post in <#${thread.parentId}>.`,
+          "The team is waiting for your reply. If nobody hears from you, this post will close " +
+            `${time(Math.floor(closesAt / 1000), TimestampStyles.RelativeTime)}.\n\n` +
+            "Reply here to keep it open. If your problem is solved, run `/resolve`.",
         ),
     ],
-    components: [reactivateButton()],
   });
+  posts.markWarned(thread.id);
+}
+
+async function closeInactivePost(thread: AnyThreadChannel, afterMins: number) {
+  await ensureOpen(thread);
+  await thread.send(
+    closingNotice(thread, new EmbedBuilder().setColor(Colors.muted).setTitle("💤 Closed for inactivity"), [
+      `There's been no reply here for ${formatDuration(afterMins * 60_000)} since the team last answered, ` +
+        "so this post has been closed.",
+    ]),
+  );
 
   posts.markClosed(thread.id, INACTIVE_REASON);
   await updateThread(thread, {
@@ -199,7 +246,7 @@ async function closeInactivePost(thread: AnyThreadChannel, afterMins: number) {
 // --- Unanswered alerts ---------------------------------------------------------
 
 /** Posts older than this are never alerted about, so turning alerts on doesn't flood the channel with old posts. */
-const ALERT_MAX_AGE = 7 * 24 * 60 * 60_000;
+const ALERT_MAX_AGE = 7 * DAY;
 const MAX_POSTS_PER_ALERT = 10;
 
 async function checkUnanswered(client: Client<true>) {

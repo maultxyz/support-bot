@@ -22,6 +22,8 @@ services:
       FEATURE_LABELS: ${FEATURE_LABELS:-enhancement}
       MIRROR_DISCORD_MESSAGES: ${MIRROR_DISCORD_MESSAGES:-true}
       MIRROR_GITHUB_COMMENTS: ${MIRROR_GITHUB_COMMENTS:-true}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      FAQ_MODEL: ${FAQ_MODEL:-claude-opus-5-5}
     volumes:
       - bot-data:/app/data
 
